@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/eyabt-proto",
+    "crates/eyabt-core",
+    "crates/eyabt-transport",
+    "crates/eyabt-bridge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+publish = false
+
+[workspace.dependencies]
+bytes = "1"
+thiserror = "2"
+sha2 = "0.10"
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+zeroize = "1"
+
+eyabt-proto = { path = "crates/eyabt-proto" }
+eyabt-core = { path = "crates/eyabt-core" }
+eyabt-transport = { path = "crates/eyabt-transport" }
+eyabt-bridge = { path = "crates/eyabt-bridge" }

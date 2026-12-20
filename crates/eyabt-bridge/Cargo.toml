@@ -1,0 +1,13 @@
+[package]
+name = "eyabt-bridge"
+description = "EYabT bridge: joins two distant islands through a tunnel transport (e.g. the internet)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+eyabt-proto.workspace = true
+eyabt-core.workspace = true
+eyabt-transport.workspace = true
