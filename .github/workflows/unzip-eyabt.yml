@@ -1,0 +1,69 @@
+name: Extract EYabT Project
+
+on:
+  push:
+    paths:
+      - 'eyabt.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract eyabt.zip into repository root
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          archive="eyabt.zip"
+
+          if [ ! -f "$archive" ]; then
+            echo "eyabt.zip was not found."
+            exit 0
+          fi
+
+          temp_dir="$(mktemp -d)"
+          trap 'rm -rf "$temp_dir"' EXIT
+
+          unzip -q "$archive" -d "$temp_dir"
+
+          # Include hidden files when checking the archive contents.
+          shopt -s dotglob nullglob
+          entries=( "$temp_dir"/* )
+
+          # If the ZIP contains one top-level directory, extract its contents.
+          if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then
+            source_dir="${entries[0]}"
+          else
+            source_dir="$temp_dir"
+          fi
+
+          # Preserve the repository's existing GitHub Actions workflows.
+          if [ -d "$source_dir/.github/workflows" ]; then
+            rm -rf "$source_dir/.github/workflows"
+          fi
+
+          cp -a "$source_dir"/. .
+
+          # Remove the uploaded archive after successful extraction.
+          rm -f "$archive"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract EYabT project"
+          git push
