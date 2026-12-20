@@ -94,6 +94,10 @@ impl Transport for MemoryLink {
         }
         Ok(lock(&self.inbox).pop_front())
     }
+
+    fn is_open(&self) -> bool {
+        self.is_connected()
+    }
 }
 
 #[cfg(test)]

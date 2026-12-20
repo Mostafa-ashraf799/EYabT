@@ -393,6 +393,55 @@ fn tunnel_failure_drops_without_marking_seen_and_recovers() {
 }
 
 #[test]
+fn dead_local_links_are_pruned_and_others_keep_working() {
+    let mut n = net(open());
+    assert_eq!(n.bridge1.local_count(), 2);
+
+    // The neighbour behind `a2` goes away.
+    n.a2.set_connected(false);
+    n.step();
+    assert_eq!(n.bridge1.local_count(), 1);
+
+    n.a.send(Spec::new(10, 20, 1).bytes()).unwrap();
+    n.step();
+    assert_eq!(drain(&n.b).len(), 1);
+}
+
+#[test]
+fn a_new_local_link_can_join_later() {
+    let mut n = net(open());
+    let (late, late_br) = MemoryLink::pair();
+    n.bridge1.add_local(Box::new(late_br));
+    assert_eq!(n.bridge1.local_count(), 3);
+
+    late.send(Spec::new(12, 20, 1).bytes()).unwrap();
+    n.step();
+    assert_eq!(drain(&n.b).len(), 1);
+}
+
+#[test]
+fn replacing_the_tunnel_keeps_working_and_keeps_routes() {
+    let mut n = net(open());
+    n.a.send(Spec::new(10, 20, 1).bytes()).unwrap();
+    n.step();
+    assert_eq!(drain(&n.b).len(), 1);
+    assert!(n.bridge1.tunnel_is_open());
+
+    // The old tunnel dies; both bridges get a fresh one.
+    n.t1.set_connected(false);
+    assert!(!n.bridge1.tunnel_is_open());
+    let (new_t1, new_t2) = MemoryLink::pair();
+    n.bridge1.replace_tunnel(Box::new(new_t1));
+    n.bridge2.replace_tunnel(Box::new(new_t2));
+    assert!(n.bridge1.tunnel_is_open());
+    assert_eq!(n.bridge1.route_of(&id(10)), Some(Side::Local));
+
+    n.a.send(Spec::new(10, 20, 2).bytes()).unwrap();
+    n.step();
+    assert_eq!(drain(&n.b).len(), 1);
+}
+
+#[test]
 fn malformed_frames_are_dropped() {
     let mut n = net(open());
     let good = Spec::new(10, 20, 1).bytes();

@@ -30,8 +30,9 @@ eyabt/
 │   ├── eyabt-transport/          # واجهة Transport الموحدة
 │   │   └── src/{lib.rs, link.rs, caps.rs}
 │   │
-│   ├── eyabt-bridge/             # جسر بين جزيرتين بعيدتين عبر النفق (إنترنت)
-│   ├── eyabt-transport-tcp/      # أول Adapter: LAN/TCP
+│   ├── eyabt-bridge/             # جسر بين جزيرتين بعيدتين عبر النفق (إنترنت)  ✅
+│   ├── eyabt-secure/             # تشفير الوصلة: Noise XX + هوية Ed25519  ✅
+│   ├── eyabt-transport-tcp/      # أول Adapter: LAN/TCP  ✅ (موجود)
 │   ├── eyabt-transport-quic/     # QUIC: internet + cellular + satellite
 │   ├── eyabt-nat/                # NAT traversal (hole punching) + relay
 │   ├── eyabt-dht/                # اكتشاف عالمي (Kademlia-like)

@@ -63,6 +63,32 @@ impl Bridge {
         self.routes.lookup(node, self.clock.now_secs())
     }
 
+    /// Attach another local link (e.g. a newly connected neighbour).
+    pub fn add_local(&mut self, link: Box<dyn Transport>) {
+        self.locals.push(link);
+    }
+
+    /// Number of local links currently attached.
+    pub fn local_count(&self) -> usize {
+        self.locals.len()
+    }
+
+    /// Whether the tunnel can currently carry traffic.
+    pub fn tunnel_is_open(&self) -> bool {
+        self.tunnel.is_open()
+    }
+
+    /// Whether the tunnel is fully set up (e.g. its secure handshake is done).
+    pub fn tunnel_is_ready(&self) -> bool {
+        self.tunnel.is_ready()
+    }
+
+    /// Swap in a new tunnel (e.g. after a reconnect). Learned routes and the
+    /// de-duplication memory are kept.
+    pub fn replace_tunnel(&mut self, tunnel: Box<dyn Transport>) {
+        self.tunnel = tunnel;
+    }
+
     /// Read everything waiting on all links and handle it. Returns how many
     /// frames were handled.
     pub fn poll(&mut self) -> usize {
@@ -85,11 +111,18 @@ impl Bridge {
     fn receive_all(&mut self) -> Vec<(Bytes, Side)> {
         let mut out = Vec::new();
         let mut errors = 0u64;
-        for link in &self.locals {
-            drain(link.as_ref(), Side::Local, &mut out, &mut errors);
+        let mut dead = Vec::new();
+        for (index, link) in self.locals.iter().enumerate() {
+            if !drain(link.as_ref(), Side::Local, &mut out, &mut errors) {
+                dead.push(index);
+            }
         }
         drain(self.tunnel.as_ref(), Side::Tunnel, &mut out, &mut errors);
         self.stats.recv_errors += errors;
+        // A local link that reports an error is gone (its neighbour left): drop it.
+        for index in dead.into_iter().rev() {
+            self.locals.remove(index);
+        }
         out
     }
 
@@ -195,15 +228,17 @@ impl Bridge {
     }
 }
 
-fn drain(link: &dyn Transport, side: Side, out: &mut Vec<(Bytes, Side)>, errors: &mut u64) {
+/// Read what is waiting on `link`. Returns `false` if the link reported an error.
+fn drain(link: &dyn Transport, side: Side, out: &mut Vec<(Bytes, Side)>, errors: &mut u64) -> bool {
     for _ in 0..MAX_PER_LINK_PER_POLL {
         match link.try_recv() {
             Ok(Some(frame)) => out.push((frame, side)),
-            Ok(None) => return,
+            Ok(None) => return true,
             Err(_) => {
                 *errors += 1;
-                return;
+                return false;
             }
         }
     }
+    true
 }

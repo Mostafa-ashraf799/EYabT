@@ -1,0 +1,11 @@
+[package]
+name = "eyabt-transport-tcp"
+description = "EYabT TCP transport adapter (length-prefixed frames over a TCP stream)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+eyabt-transport.workspace = true

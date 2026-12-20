@@ -5,10 +5,13 @@ members = [
     "crates/eyabt-core",
     "crates/eyabt-transport",
     "crates/eyabt-bridge",
+    "crates/eyabt-transport-tcp",
+    "crates/eyabt-secure",
+    "crates/eyabt-cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license-file = "LICENSE"
 publish = false
@@ -18,9 +21,12 @@ bytes = "1"
 thiserror = "2"
 sha2 = "0.10"
 ed25519-dalek = { version = "2", features = ["zeroize"] }
+getrandom = "0.2"
 zeroize = "1"
 
 eyabt-proto = { path = "crates/eyabt-proto" }
 eyabt-core = { path = "crates/eyabt-core" }
 eyabt-transport = { path = "crates/eyabt-transport" }
 eyabt-bridge = { path = "crates/eyabt-bridge" }
+eyabt-transport-tcp = { path = "crates/eyabt-transport-tcp" }
+eyabt-secure = { path = "crates/eyabt-secure" }

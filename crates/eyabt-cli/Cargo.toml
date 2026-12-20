@@ -1,0 +1,26 @@
+[package]
+name = "eyabt-cli"
+description = "EYabT command-line node and bridge (testing / early deployments)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+name = "eyabt_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eyabt-cli"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+sha2.workspace = true
+eyabt-proto.workspace = true
+eyabt-core.workspace = true
+eyabt-transport.workspace = true
+eyabt-transport-tcp.workspace = true
+eyabt-bridge.workspace = true
+eyabt-secure.workspace = true
+getrandom.workspace = true
