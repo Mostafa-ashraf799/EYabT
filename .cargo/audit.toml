@@ -1,0 +1,6 @@
+[advisories]
+# RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend bug, patched only in 5.1.0.
+# Not exploitable here: we build on stable (the 4.x AVX-512 backend needs nightly) and
+# force the "serial" backend in .cargo/config.toml. Remove this once ed25519-dalek and
+# x25519-dalek release versions that depend on curve25519-dalek >= 5.1.
+ignore = ["RUSTSEC-2026-0620"]

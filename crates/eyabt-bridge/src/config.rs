@@ -13,6 +13,11 @@ pub struct BridgeConfig {
     pub rate_burst: u64,
     /// Sustained forwarding rate (frames per second).
     pub rate_per_sec: u64,
+    /// Signature checks allowed in a burst / per second when an admission
+    /// filter is installed. Separate from the forwarding limit so a flood of
+    /// forged frames can neither burn the CPU nor use up the real traffic's budget.
+    pub verify_burst: u64,
+    pub verify_per_sec: u64,
     pub dedup_capacity: usize,
     pub dedup_ttl_secs: u64,
     pub route_capacity: usize,
@@ -27,6 +32,8 @@ impl Default for BridgeConfig {
             forward_unknown_destinations: true,
             rate_burst: 200,
             rate_per_sec: 100,
+            verify_burst: 2_000,
+            verify_per_sec: 1_000,
             dedup_capacity: 65_536,
             dedup_ttl_secs: 600,
             route_capacity: 4_096,

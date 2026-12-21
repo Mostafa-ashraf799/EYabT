@@ -23,4 +23,8 @@ eyabt-transport.workspace = true
 eyabt-transport-tcp.workspace = true
 eyabt-bridge.workspace = true
 eyabt-secure.workspace = true
+eyabt-e2e.workspace = true
 getrandom.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true

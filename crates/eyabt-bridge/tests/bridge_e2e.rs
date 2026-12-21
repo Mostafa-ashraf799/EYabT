@@ -465,3 +465,72 @@ fn unknown_protocol_version_is_refused_not_guessed() {
     assert!(drain(&n.b).is_empty());
     assert_eq!(n.bridge1.stats().dropped(DropReason::Malformed), 1);
 }
+
+// ---- admission filter ---------------------------------------------------
+
+/// Admits only payloads that start with 0xAA (a stand-in for "valid signature").
+fn only_aa(_: &Header, payload: &[u8]) -> bool {
+    payload.first() == Some(&0xAA)
+}
+
+#[test]
+fn refused_frames_cannot_poison_dedup_or_hijack_routes() {
+    let mut n = net(open());
+    n.bridge1.set_admission(Box::new(only_aa));
+    n.bridge2.set_admission(Box::new(only_aa));
+
+    // Mallory (island A) races a forged copy of node 1's packet id, and also
+    // pretends to be node 7, who really lives on island B.
+    let forged = Spec {
+        payload: b"\xBBforged",
+        ..Spec::new(1, 7, 42)
+    };
+    let hijack = Spec {
+        payload: b"\xBBhijack",
+        ..Spec::new(7, 1, 43)
+    };
+    n.a2.send(forged.bytes()).unwrap();
+    n.a2.send(hijack.bytes()).unwrap();
+    n.step();
+    assert!(drain(&n.b).is_empty());
+    assert_eq!(n.bridge1.stats().dropped(DropReason::Unauthenticated), 2);
+    assert_eq!(n.bridge1.route_of(&id(7)), None, "no hijacked route");
+    assert_eq!(
+        n.bridge1.route_of(&id(1)),
+        None,
+        "no route learned from a forgery"
+    );
+
+    // The genuine frame with the same packet id still goes through.
+    let genuine = Spec {
+        payload: b"\xAAgenuine",
+        ..Spec::new(1, 7, 42)
+    };
+    n.a.send(genuine.bytes()).unwrap();
+    n.step();
+    assert_eq!(drain(&n.b).len(), 1, "dedup was not poisoned");
+}
+
+#[test]
+fn the_verification_budget_bounds_the_work_a_flood_can_cause() {
+    let config = BridgeConfig {
+        verify_burst: 10,
+        verify_per_sec: 0,
+        ..open()
+    };
+    let mut n = net(config);
+    n.bridge1.set_admission(Box::new(only_aa));
+    for pid in 0..50u8 {
+        let junk = Spec {
+            payload: b"\xBBjunk",
+            ..Spec::new(2, 7, pid)
+        };
+        n.a2.send(junk.bytes()).unwrap();
+    }
+    n.step();
+    let stats = n.bridge1.stats();
+    assert_eq!(stats.dropped(DropReason::Unauthenticated), 10);
+    assert_eq!(stats.dropped(DropReason::VerifyBudget), 40);
+    // The forwarding budget was never touched by the junk.
+    assert_eq!(stats.dropped(DropReason::RateLimited), 0);
+}

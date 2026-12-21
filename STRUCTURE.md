@@ -32,6 +32,7 @@ eyabt/
 │   │
 │   ├── eyabt-bridge/             # جسر بين جزيرتين بعيدتين عبر النفق (إنترنت)  ✅
 │   ├── eyabt-secure/             # تشفير الوصلة: Noise XX + هوية Ed25519  ✅
+│   ├── eyabt-e2e/                # توقيع كل حزمة + تشفير end-to-end  ✅
 │   ├── eyabt-transport-tcp/      # أول Adapter: LAN/TCP  ✅ (موجود)
 │   ├── eyabt-transport-quic/     # QUIC: internet + cellular + satellite
 │   ├── eyabt-nat/                # NAT traversal (hole punching) + relay

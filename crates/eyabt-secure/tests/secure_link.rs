@@ -523,3 +523,46 @@ fn garbage_instead_of_a_handshake_fails_cleanly() {
     assert_eq!(link.failure(), Some(SecureError::Handshake));
     assert!(!link.is_open());
 }
+
+#[test]
+fn an_initiator_pinned_to_someone_else_never_reveals_its_identity() {
+    // A expects identity 9 but meets identity 2. A must refuse *before* sending
+    // its own identity proof: on the wire it only ever sent the two handshake
+    // messages.
+    let mut p = Pair::new(
+        SecureConfig::pinned(NodeId([9; 32])),
+        SecureConfig::any_peer(),
+        None,
+    );
+    p.run();
+    assert_eq!(
+        p.a.failure(),
+        Some(SecureError::PeerNotAllowed(p.b_id)),
+        "A must refuse B"
+    );
+    let wire = p.wire_a.lock().unwrap();
+    assert_eq!(
+        wire.len(),
+        2,
+        "no identity proof may be sent to a wrong peer"
+    );
+    let a_public = identity(1).public_key();
+    assert!(wire.iter().all(|r| !contains(r, &a_public)));
+}
+
+#[test]
+fn a_slow_reader_gets_every_frame_in_order_without_loss() {
+    let mut p = Pair::open();
+    p.run();
+    // 24 MiB queued while B reads nothing: B's buffer is capped, the rest waits
+    // in the link, and nothing is lost or reordered.
+    for i in 0..24u8 {
+        p.a.send(Bytes::from(vec![i; 1 << 20])).unwrap();
+    }
+    p.run();
+    assert_eq!(p.got_b.len(), 24);
+    for (i, f) in p.got_b.iter().enumerate() {
+        assert_eq!(f.len(), 1 << 20);
+        assert!(f.iter().all(|b| *b == i as u8));
+    }
+}

@@ -10,6 +10,7 @@ publish.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 snow = "0.9"
+zeroize.workspace = true
 eyabt-proto.workspace = true
 eyabt-core.workspace = true
 eyabt-transport.workspace = true

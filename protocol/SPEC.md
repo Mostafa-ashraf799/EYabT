@@ -63,3 +63,60 @@
 6. `PeerPolicy::Only(NodeId)` = ارفض أي هوية تانية بعد التحقق.
 
 **حدود معروفة:** الوسيط (الجسر) لسه بيشوف الـ header. مفيش تشفير end-to-end ولا توقيع لكل Frame.
+
+## End-to-end layer v2 (توقيع + جلسات بـ forward secrecy)
+
+بتحمي المسار كله، مش وصلة واحدة. **v2 بتشيل التشفير الثابت (mode 1) خالص**، كل رسالة unicast بتتشفّر جوه جلسة.
+
+### Envelope (payload لـ Frame من نوع `Message`)
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | version (=1) |
+| 1 | 1 | mode: 0 موقّع فقط (broadcast)، 2 جلسة (unicast) |
+| 2 | 32 | Ed25519 public key للمرسل |
+| 34 | 32 | aux |
+| 66 | 64 | signature |
+| 130 | n | body (نص مفتوح في mode 0، أو ciphertext + tag 16 بايت في mode 2) |
+
+`aux`: أصفار في mode 0. في mode 2: `session_id(16) || counter(8, big-endian) || أصفار(8)`، والأصفار إجبارية (غيرها = رفض).
+
+**التوقيع** على `"eyabt-e2e-sig-v1" || canonical_header || mode || aux || body`. الـ `canonical_header` هو الـ header المشفّر بالـ codec بعد تصفير `hop_limit` وبـ `payload_len = 0`. ولازم `SHA-256("eyabt-node-id-v1" || sender_key) == header.source`.
+
+### Hello (Control frame، unicast، 258 بايت)
+
+`kind(1) || announcement(129) || eph(32) || echo(32) || signature(64)`
+
+- `kind`: 1 طلب، 2 رد. `eph`: مفتاح X25519 مؤقت (مرفوض لو كله أصفار). `echo`: في الرد = الـ `eph` اللي بيرد عليه، وفي الطلب أصفار إجباري.
+- `announcement` = `version(1) || ed25519_pub(32) || x25519_pub(32) || signature(64)`، التوقيع على `"eyabt-e2e-keybind-v1" || ed_pub || x_pub`. لازم يطابق `header.source`.
+- `signature` على `"eyabt-e2e-hello-v1" || canonical_header || kind || eph || echo` (يعني مربوطة بالـ header: packet_id والتوقيت والمصدر والوجهة).
+- X25519 الثابت للعقدة مشتق من الهوية: `SHA-256("eyabt-derive-key-v1" || len(ctx) || ctx || seed)`، ctx = `"e2e-x25519-v1"`.
+
+### تأسيس الجلسة (3DH)
+
+الـ initiator (مرسل الطلب) I، الـ responder R. كل واحد بيعمل `eph` جديد. المفاتيح الثابتة `s`. القيم:
+`dh1 = X25519(e_I, e_R)`، `dh2 = X25519(e_I, s_R)`، `dh3 = X25519(s_I, e_R)`. أي ناتج غير مساهم (low-order) = رفض.
+
+`okm(80) = HKDF-SHA256(salt = id_I || id_R, ikm = dh1 || dh2 || dh3, info = "eyabt-e2e-root-v1" || e_I || e_R)` → `session_id = okm[0..16]`، `ck_I→R = okm[16..48]`، `ck_R→I = okm[48..80]`.
+
+الـ responder بيبني الجلسة أول ما يستقبل الطلب (ويرد). الـ initiator بيكمّلها لما يوصله رد بـ `echo` بيطابق عرضه المعلّق (60 ثانية، ويتعاد استخدامه في إعادة المحاولة). طلب مكرر بنفس `eph` بياخد نفس الرد من غير جلسة زيادة.
+
+### Ratchet
+
+لكل اتجاه سلسلة: `(next_ck, message_key) = HKDF-SHA256(salt = none, ikm = ck, info = "eyabt-e2e-chain-v1")` (64 بايت). كل رسالة بتستخدم مفتاح العداد الحالي والسلسلة بتتقدم وبتمسح القديم (zeroize). الـ AEAD = ChaCha20-Poly1305 بـ nonce صفري (مفتاح لكل رسالة) و `AAD = canonical_header || sender_key || aux`.
+
+المستقبل: عداد أقل من المتوقع يتقبّل بس لو مفتاحه محفوظ (رسالة اتأخرت) ويتمسح بعد الاستخدام، وإلا `Replay`. عداد قدّام بأكتر من 256 = رفض. **الحالة بتتغير بعد نجاح التحقق من الرسالة بس.**
+
+### إدارة الجلسات
+
+- جلسة جديدة بعد 600 ثانية أو 1000 رسالة (بتتعمل أثناء الإرسال، والرسالة الحالية بتخرج على القديمة).
+- الجلسة بتتمسح بعد ساعة. 4 جلسات كحد أقصى لكل نظير، و1024 إجمالًا (الأقدم يتشال الأول).
+- ترتيب فحص المستقبل: الطول والنسخة والـ mode مقابل الوجهة والأصفار المحجوزة → hash المفتاح = source → التوقيع → الصلاحية (`expires_at`، و`created_at` مش أكتر من 300 ثانية في المستقبل) → تكرار `packet_id` → الجلسة (ولازم تتبع نفس المرسل) → العداد → فك التشفير. الـ `packet_id` بيتسجل **بعد** النجاح بس.
+
+### قبول الجسور (`FrameAdmission`)
+
+الجسر بيتحقق ستاتيكيًا (`verify_envelope` / `admit`) من كل إطار **قبل** الـ dedup وقبل تعلّم أي مسار. `Message`: توقيع سليم. `Control`: Hello كامل بتوقيع سليم. أي نوع تاني = رفض (fail closed). في ميزانية تحقق منفصلة (`verify_burst` / `verify_per_sec`).
+
+### حدود معروفة
+
+الـ ratchet أحادي الاتجاه داخل الجلسة: مفتاح سلسلة حالي مسروق بيكشف الرسايل لحد الجلسة الجاية (تجديد كل 10 دقايق)، ومفيش DH ratchet كامل. مفيش مكوّن post-quantum. الـ header (المصدر والوجهة والتوقيت والحجم) ظاهر للجسور.

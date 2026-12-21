@@ -41,6 +41,10 @@ pub enum DropReason {
     UnknownDestination,
     /// The bridge's rate limit is exhausted.
     RateLimited,
+    /// The admission filter refused the frame (bad or missing signature).
+    Unauthenticated,
+    /// Too many frames needed signature checks at once (protects the CPU).
+    VerifyBudget,
     /// The outgoing link refused the frame (e.g. the tunnel is down).
     SendFailed,
 }

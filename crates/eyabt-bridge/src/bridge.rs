@@ -4,12 +4,33 @@ use crate::stats::BridgeStats;
 use crate::types::{DropReason, Outcome, Side};
 use bytes::Bytes;
 use eyabt_core::{check_forwardable, Clock, DedupCache, ForwardError, RateLimit, RouteTable};
-use eyabt_proto::{decode_header, decrement_hop_limit, Destination, Flags, NodeId, HEADER_LEN};
+use eyabt_proto::{
+    decode_header, decrement_hop_limit, Destination, Flags, Header, NodeId, HEADER_LEN,
+};
 use eyabt_transport::Transport;
 use std::sync::Arc;
 
 /// Frames read from one link per `poll` (keeps one noisy link from starving the rest).
 const MAX_PER_LINK_PER_POLL: usize = 1024;
+
+/// Decides whether a frame is authentic enough to be looked at further.
+///
+/// It sees the header and the payload bytes as they travel (so it can check
+/// a signature) but never any key that could decrypt them. Frames it refuses
+/// are dropped *before* they can touch the dedup cache or teach the bridge a
+/// route, so forged frames cannot poison either.
+pub trait FrameAdmission: Send + Sync {
+    fn admit(&self, header: &Header, payload: &[u8]) -> bool;
+}
+
+impl<F> FrameAdmission for F
+where
+    F: Fn(&Header, &[u8]) -> bool + Send + Sync,
+{
+    fn admit(&self, header: &Header, payload: &[u8]) -> bool {
+        self(header, payload)
+    }
+}
 
 /// A bridge between a local island and a tunnel.
 ///
@@ -22,6 +43,8 @@ pub struct Bridge {
     dedup: DedupCache,
     routes: RouteTable<Side>,
     limiter: RateLimit,
+    verify_limiter: RateLimit,
+    admission: Option<Box<dyn FrameAdmission>>,
     stats: BridgeStats,
 }
 
@@ -37,12 +60,20 @@ impl Bridge {
             dedup: DedupCache::new(config.dedup_capacity, config.dedup_ttl_secs),
             routes: RouteTable::new(config.route_capacity, config.route_ttl_secs),
             limiter: RateLimit::new(config.rate_burst, config.rate_per_sec, now),
+            verify_limiter: RateLimit::new(config.verify_burst, config.verify_per_sec, now),
+            admission: None,
             config,
             clock,
             locals,
             tunnel,
             stats: BridgeStats::default(),
         }
+    }
+
+    /// Only carry frames the filter admits (for example, ones with a valid
+    /// sender signature). Without a filter the bridge trusts headers as sent.
+    pub fn set_admission(&mut self, admission: Box<dyn FrameAdmission>) {
+        self.admission = Some(admission);
     }
 
     /// Turn the bridge on or off. Takes effect on the next frame.
@@ -154,6 +185,15 @@ impl Bridge {
 
         if matches!(header.destination, Destination::Broadcast) && !self.config.allow_broadcast {
             return drop(D::BroadcastBlocked);
+        }
+
+        if let Some(admission) = &self.admission {
+            if !self.verify_limiter.try_acquire(now) {
+                return drop(D::VerifyBudget);
+            }
+            if !admission.admit(&header, &frame[HEADER_LEN..]) {
+                return drop(D::Unauthenticated);
+            }
         }
 
         if self.dedup.contains(&header.packet_id, now) {

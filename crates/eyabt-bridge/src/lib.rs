@@ -14,7 +14,7 @@ mod config;
 mod stats;
 mod types;
 
-pub use bridge::Bridge;
+pub use bridge::{Bridge, FrameAdmission};
 pub use config::BridgeConfig;
 pub use stats::BridgeStats;
 pub use types::{DropReason, Outcome, Side};

@@ -5,8 +5,10 @@
 //! protocol logic lives in the portable crates.
 //!
 //! The bridge-to-bridge tunnel is always encrypted and mutually authenticated
-//! (`eyabt-secure`). Local neighbour links and demo-node payloads are still
-//! plaintext, which is why non-loopback local addresses need an explicit opt-in.
+//! (`eyabt-secure`), and node messages are signed and end-to-end encrypted
+//! (`eyabt-e2e`). Local neighbour links carry those sealed frames but are not
+//! themselves encrypted, so headers are visible there; that is why non-loopback
+//! local addresses need an explicit opt-in.
 
 #![forbid(unsafe_code)]
 
@@ -15,7 +17,7 @@ mod node;
 mod runner;
 
 pub use identity::{load_or_create, parse_node_id_hex, OsRng};
-pub use node::{node_id_from_name, NodeClient, Received};
+pub use node::{NodeClient, Received};
 pub use runner::{ensure_loopback_or_allowed, BridgeRunner, TunnelMode};
 
 use eyabt_core::Clock;

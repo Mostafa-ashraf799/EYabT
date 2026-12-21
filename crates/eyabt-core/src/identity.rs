@@ -12,6 +12,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 const NODE_ID_DOMAIN: &[u8] = b"eyabt-node-id-v1";
+const DERIVE_DOMAIN: &[u8] = b"eyabt-derive-key-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum IdentityError {
@@ -65,6 +66,19 @@ impl Identity {
 
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.signing.sign(message).to_bytes()
+    }
+
+    /// Derive a 32-byte secret for another purpose (for example an X25519
+    /// key) from this identity, domain-separated by `context`. Different
+    /// contexts give unrelated keys, and none reveals the signing key.
+    pub fn derive_key(&self, context: &[u8]) -> Zeroizing<[u8; 32]> {
+        let seed = Zeroizing::new(self.signing.to_bytes());
+        let mut hasher = Sha256::new();
+        hasher.update(DERIVE_DOMAIN);
+        hasher.update((context.len() as u64).to_be_bytes());
+        hasher.update(context);
+        hasher.update(&seed[..]);
+        Zeroizing::new(hasher.finalize().into())
     }
 }
 

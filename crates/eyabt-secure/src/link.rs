@@ -25,6 +25,9 @@ const AUTH_DOMAIN: &[u8] = b"eyabt-link-auth-v1";
 pub const MAX_FRAME_LEN: usize = 2 * 1024 * 1024;
 /// Completed frames buffered before we stop reading from the inner link.
 const INBOX_CAPACITY: usize = 1024;
+/// Total bytes of completed frames buffered. Without this cap a peer could
+/// park `INBOX_CAPACITY * MAX_FRAME_LEN` (2 GiB) in memory.
+const INBOX_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Which side of the handshake this end plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +124,7 @@ enum Phase {
 struct State {
     phase: Phase,
     inbox: VecDeque<Bytes>,
+    inbox_bytes: usize,
     reassembly: Vec<u8>,
     scratch: Vec<u8>,
     sent: u64,
@@ -178,7 +182,8 @@ impl SecureLink {
         let keypair = builder
             .generate_keypair()
             .map_err(|_| SecureError::Handshake)?;
-        let builder = builder.local_private_key(&keypair.private);
+        let private = zeroize::Zeroizing::new(keypair.private);
+        let builder = builder.local_private_key(&private);
         let mut handshake = match role {
             Role::Initiator => builder.build_initiator(),
             Role::Responder => builder.build_responder(),
@@ -208,6 +213,7 @@ impl SecureLink {
             state: Mutex::new(State {
                 phase: Phase::Handshake(Box::new(handshake)),
                 inbox: VecDeque::new(),
+                inbox_bytes: 0,
                 reassembly: Vec::new(),
                 scratch,
                 sent: 0,
@@ -232,6 +238,14 @@ impl SecureLink {
         lock(&self.state).failure.clone()
     }
 
+    /// Drive the handshake forward without reading any application data, so a
+    /// caller that only wants to know "is it established yet?" cannot swallow
+    /// the first frames of the session.
+    pub fn advance_handshake(&self) {
+        let mut guard = lock(&self.state);
+        self.pump_until(&mut guard, true);
+    }
+
     /// Whether the handshake and identity exchange are complete.
     pub fn is_established(&self) -> bool {
         matches!(lock(&self.state).phase, Phase::Established { .. })
@@ -240,10 +254,20 @@ impl SecureLink {
     // ---- driving the state machine -------------------------------------
 
     fn pump(&self, st: &mut State) {
+        self.pump_until(st, false);
+    }
+
+    fn pump_until(&self, st: &mut State, stop_when_established: bool) {
         if st.failure.is_some() {
             return;
         }
-        while st.inbox.len() < INBOX_CAPACITY {
+        loop {
+            if stop_when_established && matches!(st.phase, Phase::Established { .. }) {
+                break;
+            }
+            if st.inbox.len() >= INBOX_CAPACITY || st.inbox_bytes >= INBOX_MAX_BYTES {
+                break;
+            }
             match self.inner.try_recv() {
                 Ok(Some(message)) => {
                     if let Err(error) = self.on_message(st, &message) {
@@ -318,16 +342,29 @@ impl SecureLink {
                 .map_err(|_| SecureError::Handshake)?,
         );
 
-        // Prove who we are: sign the session's handshake hash with our identity key.
-        let signature = self.identity.sign(&auth_message(&hash, self.role));
+        // The responder proves itself first. The initiator stays silent until it
+        // has checked who answered, so an active attacker posing as the
+        // responder learns nothing about the initiator's identity.
+        if self.role == Role::Responder {
+            self.send_auth(st, &mut transport, &hash)?;
+        }
+        st.phase = Phase::Auth { transport, hash };
+        Ok(())
+    }
+
+    /// Prove who we are: sign the session's handshake hash with our identity key.
+    fn send_auth(
+        &self,
+        st: &mut State,
+        transport: &mut TransportState,
+        hash: &[u8],
+    ) -> Result<(), SecureError> {
+        let signature = self.identity.sign(&auth_message(hash, self.role));
         let mut auth = Vec::with_capacity(AUTH_LEN);
         auth.push(REC_AUTH);
         auth.extend_from_slice(&self.identity.public_key());
         auth.extend_from_slice(&signature);
-        self.seal(st_parts(st), &mut transport, &auth)?;
-
-        st.phase = Phase::Auth { transport, hash };
-        Ok(())
+        self.seal(st_parts(st), transport, &auth)
     }
 
     fn on_auth(
@@ -360,6 +397,9 @@ impl SecureLink {
                 return Err(SecureError::PeerNotAllowed(peer));
             }
         }
+        if self.role == Role::Initiator {
+            self.send_auth(st, &mut transport, &hash)?;
+        }
         self.peer.set(Some(peer));
         st.phase = Phase::Established { transport };
         Ok(())
@@ -386,6 +426,7 @@ impl SecureLink {
                     return Err(SecureError::Protocol("empty frame"));
                 }
                 let frame = mem::take(&mut st.reassembly);
+                st.inbox_bytes += frame.len();
                 st.inbox.push_back(Bytes::from(frame));
             }
             _ => return Err(SecureError::Protocol("bad chunk flag")),
@@ -424,7 +465,7 @@ impl SecureLink {
         parts: Parts<'_>,
         transport: &mut TransportState,
         message: &[u8],
-    ) -> Result<Vec<u8>, SecureError> {
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, SecureError> {
         if message.len() > MAX_NOISE_MSG {
             return Err(SecureError::Crypto);
         }
@@ -437,7 +478,9 @@ impl SecureLink {
         {
             transport.rekey_incoming();
         }
-        Ok(parts.scratch[..n].to_vec())
+        let plain = zeroize::Zeroizing::new(parts.scratch[..n].to_vec());
+        parts.scratch[..n].fill(0);
+        Ok(plain)
     }
 }
 
@@ -504,7 +547,8 @@ impl Transport for SecureLink {
         };
         let mut result = Ok(());
         let mut chunks = frame.chunks(self.chunk_len).peekable();
-        let mut plain = Vec::with_capacity(DATA_HEADER_LEN + self.chunk_len);
+        let mut plain =
+            zeroize::Zeroizing::new(Vec::with_capacity(DATA_HEADER_LEN + self.chunk_len));
         while let Some(chunk) = chunks.next() {
             plain.clear();
             plain.push(REC_DATA);
@@ -533,6 +577,7 @@ impl Transport for SecureLink {
         let st = &mut *guard;
         self.pump(st);
         if let Some(frame) = st.inbox.pop_front() {
+            st.inbox_bytes = st.inbox_bytes.saturating_sub(frame.len());
             return Ok(Some(frame));
         }
         if st.failure.is_some() {

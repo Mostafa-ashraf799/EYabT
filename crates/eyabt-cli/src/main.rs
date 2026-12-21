@@ -10,10 +10,9 @@
 
 use eyabt_bridge::BridgeConfig;
 use eyabt_cli::{
-    ensure_loopback_or_allowed, load_or_create, node_id_from_name, parse_node_id_hex, BridgeRunner,
-    NodeClient, TunnelMode,
+    ensure_loopback_or_allowed, load_or_create, parse_node_id_hex, BridgeRunner, NodeClient,
+    TunnelMode,
 };
-use eyabt_proto::NodeId;
 use eyabt_secure::SecureConfig;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -31,7 +30,7 @@ USAGE:
   eyabt-cli bridge --enable --identity-file FILE
                    (--tunnel-listen ADDR | --tunnel-connect ADDR)
                    (--tunnel-peer ID | --tunnel-any-peer) [options]
-  eyabt-cli node --name NAME --connect ADDR [options]
+  eyabt-cli node --identity-file FILE --connect ADDR [options]
 
 ID:
   Prints this node's ID (creating the identity file on first use). Share the
@@ -52,12 +51,13 @@ BRIDGE OPTIONS:
                          encrypted; the tunnel always is)
 
 NODE OPTIONS:
-  --name NAME            this node's demo name
+  --identity-file FILE   this node's long-term key (created if missing, mode 0600)
   --connect ADDR         the bridge (or node) to connect to
-  --send TO:TEXT         send TEXT to the node named TO (repeatable)
+  --send ID:TEXT         send TEXT to the node with 64-hex ID (repeatable); the
+                         message is signed and end-to-end encrypted
   --wait N               keep listening for N seconds after sending [5]
-  --peer NAME            a name to recognise in output (repeatable)
-  --insecure-plaintext   allow a non-loopback address
+  --insecure-plaintext   allow a non-loopback address (the link is not encrypted;
+                         message bodies still are, headers are not)
 ";
 
 fn main() -> ExitCode {
@@ -270,9 +270,13 @@ fn run_node(args: &[String]) -> Result<(), String> {
     let flags = Flags::parse(
         args,
         &["insecure-plaintext"],
-        &["name", "connect", "send", "wait", "peer"],
+        &["identity-file", "connect", "send", "wait"],
     )?;
-    let name = flags.one("name")?.ok_or("--name is required")?;
+    let identity_path = flags
+        .one("identity-file")?
+        .ok_or("--identity-file is required")?;
+    let (identity, _) = load_or_create(Path::new(identity_path))?;
+    let identity = Arc::new(identity);
     let addr = parse_addr(
         flags.one("connect")?.ok_or("--connect is required")?,
         "--connect",
@@ -288,46 +292,41 @@ fn run_node(args: &[String]) -> Result<(), String> {
     for spec in flags.all("send") {
         let (to, text) = spec
             .split_once(':')
-            .filter(|(to, _)| !to.is_empty())
-            .ok_or_else(|| format!("--send '{spec}' must look like NAME:TEXT"))?;
-        sends.push((to.to_string(), text.to_string()));
+            .ok_or_else(|| format!("--send '{spec}' must look like ID:TEXT"))?;
+        sends.push((parse_node_id_hex(to)?, text.to_string()));
     }
 
-    let mut names: HashMap<NodeId, String> = HashMap::new();
-    names.insert(node_id_from_name(name), name.to_string());
-    for peer in flags.all("peer") {
-        names.insert(node_id_from_name(peer), peer.clone());
-    }
-    for (to, _) in &sends {
-        names.insert(node_id_from_name(to), to.clone());
-    }
-
-    let node =
-        NodeClient::connect(name, &addr).map_err(|e| format!("cannot connect to {addr}: {e}"))?;
-    println!("node '{name}' connected to {addr}");
+    let node = NodeClient::connect(identity.clone(), &addr)
+        .map_err(|e| format!("cannot connect to {addr}: {e}"))?;
+    println!("node {} connected to {addr}", identity.node_id());
 
     for (to, text) in &sends {
-        node.send_text(to, text)
-            .map_err(|e| format!("send to '{to}' failed: {e}"))?;
-        println!("sent to {to}: {text}");
+        node.send_text(*to, text)
+            .map_err(|e| format!("send to {to} failed: {e}"))?;
+        println!("queued for {}…: {text}", &to.to_string()[..16]);
     }
 
     let deadline = Instant::now() + Duration::from_secs(wait);
     while Instant::now() < deadline {
         match node.try_recv() {
             Ok(Some(msg)) => {
-                let who = names.get(&msg.source).cloned().unwrap_or_else(|| {
-                    let hex = msg.source.to_string();
-                    format!("{}…", &hex[..8])
-                });
                 println!(
-                    "received from {who} (hops left {}): {}",
-                    msg.hop_limit, msg.text
+                    "received from {}… (verified{}; hops left {}): {}",
+                    &msg.source.to_string()[..16],
+                    if msg.encrypted { ", encrypted" } else { "" },
+                    msg.hop_limit,
+                    msg.text
                 );
             }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
             Err(e) => return Err(format!("connection lost: {e}")),
         }
+    }
+    if node.rejected() > 0 {
+        println!(
+            "rejected {} frame(s) that failed verification",
+            node.rejected()
+        );
     }
     Ok(())
 }

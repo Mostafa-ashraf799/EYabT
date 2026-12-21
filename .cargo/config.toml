@@ -1,0 +1,6 @@
+# Force the portable, constant-time curve25519 backend. RUSTSEC-2026-0620 is a bug
+# in the AVX-512 backend of curve25519-dalek (needs nightly on 4.x); pinning
+# "serial" removes the exposure even if someone builds with a nightly toolchain.
+# (If RUSTFLAGS is set in the environment it overrides this: keep the cfg there too.)
+[build]
+rustflags = ["--cfg", "curve25519_dalek_backend=\"serial\""]
