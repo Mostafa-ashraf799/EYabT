@@ -63,8 +63,32 @@ eyabt-cli node --identity-file alice.key --connect 127.0.0.1:7001 --send ID_BOB:
 - `--tunnel-any-peer`: التشفير شغال لكن مش هتعرف مين على الطرف التاني.
 - أول رسالة لعقدة جديدة بتستنى مصافحة تلقائية (Hello) تعمل جلسة، والجلسة بتتجدد لوحدها كل 10 دقايق أو 1000 رسالة.
 
-**حدود صريحة (v0.5):** مفتاح السلسلة *الحالي* لو اتسرق بيكشف الرسايل لحد التجديد الجاي (مفيش DH ratchet كامل)، ومفيش تشفير post-quantum لسه، والـ header (مين بيكلم مين ووقته وحجمه) ظاهر للجسور. مفيش NAT traversal، ولازم عنوان قابل للوصول لأحد الجسرين. التفاصيل في `docs/adr/0003-e2e-and-admission.md` و `docs/adr/0004-forward-secrecy.md`.
+**حدود صريحة (v0.5):** مفتاح السلسلة *الحالي* لو اتسرق بيكشف الرسايل لحد التجديد الجاي (مفيش DH ratchet كامل)، وتشفير الرسائل بقى hybrid post-quantum (X25519 + ML-KEM-768) لكن وصلة Noise بين الجسور والتواقيع (Ed25519) لسه كلاسيكية (ADR-0006)، والـ header (مين بيكلم مين ووقته وحجمه) ظاهر للجسور. الـ NAT traversal (QUIC punch) متجرب على loopback بس وبيشتغل مع cone NAT مش symmetric NAT، ومفيش relay (الاكتشاف التلقائي بقى عن طريق rendezvous في v0.8). التفاصيل في `docs/adr/0003-e2e-and-admission.md` و `docs/adr/0004-forward-secrecy.md`.
 
 ## الرخصة
 
 EYabT Community License v1.0 (مسودة) — شوف `LICENSING.md`. ملف `LICENSE` الحالي placeholder لحد ما المحامي يعتمد النص النهائي.
+
+
+## نفق QUIC و NAT traversal (v0.6)
+```bash
+# الجسر B بيستنى على UDP:
+eyabt-cli bridge --enable --identity-file b.key --tunnel-peer <ID_A> \
+  --tunnel-transport quic --tunnel-listen 0.0.0.0:7300
+# الجسر A بيتصل:
+eyabt-cli bridge --enable --identity-file a.key --tunnel-peer <ID_B> \
+  --tunnel-transport quic --tunnel-connect B_PUBLIC_IP:7300
+# وضع NAT punch: B ورا NAT، بيبعت حزم لعنوان A العام، و A بيتصل بـ B من بورت ثابت
+eyabt-cli bridge --enable ... --tunnel-transport quic --tunnel-listen 0.0.0.0:7300 --tunnel-punch A_PUBLIC_IP:PORT
+```
+التفاصيل والحدود: `docs/adr/0005-quic-and-nat-traversal.md`.
+
+## اكتشاف العناوين تلقائيًا (v0.8)
+```bash
+# على أي سيرفر له عنوان عام:
+eyabt-cli rendezvous --listen 0.0.0.0:7400
+# على كل جسر (من غير ما تكتب عنوان الجسر التاني):
+eyabt-cli bridge --enable --identity-file a.key --tunnel-peer <ID_B> --tunnel-rendezvous SERVER_IP:7400
+eyabt-cli bridge --enable --identity-file b.key --tunnel-peer <ID_A> --tunnel-rendezvous SERVER_IP:7400
+```
+السيرفر مش موثوق: الهوية بتتأكد بين الجسرين نفسهم. التفاصيل والحدود في `docs/adr/0007-rendezvous.md`.

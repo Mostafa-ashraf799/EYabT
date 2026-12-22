@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-EYabT-1.0
+use crate::OsRng;
 use crate::SystemClock;
 use bytes::Bytes;
 use eyabt_bridge::{Bridge, BridgeConfig};
 use eyabt_core::Identity;
+use eyabt_nat::{discover, Discovery, NatError};
 use eyabt_proto::NodeId;
 use eyabt_secure::{PeerHandle, Role, SecureConfig, SecureLink};
 use eyabt_transport::{ClosedLink, LinkCaps, Transport, TransportError};
+use eyabt_transport_quic::{PunchHandle, QuicEndpoint};
 use eyabt_transport_tcp::TcpLink;
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +37,16 @@ pub enum TunnelMode {
         addr: SocketAddr,
         last_attempt: Option<Instant>,
     },
+    /// QUIC (UDP). One socket both accepts and dials, which is what NAT
+    /// hole punching needs. `remote` + `dial` = connect out (retrying);
+    /// `remote` without `dial` = wait while punching a hole toward it.
+    Quic {
+        endpoint: QuicEndpoint,
+        remote: Option<SocketAddr>,
+        dial: bool,
+        last_attempt: Option<Instant>,
+        _punch: Option<PunchHandle>,
+    },
 }
 
 impl TunnelMode {
@@ -41,6 +54,70 @@ impl TunnelMode {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         Ok(Self::Listen(listener))
+    }
+
+    /// QUIC: wait for the remote bridge on a UDP port.
+    pub fn quic_listen(addr: SocketAddr) -> io::Result<Self> {
+        Self::quic(addr, None, false, true)
+    }
+
+    /// QUIC: dial the remote bridge (it must be reachable, or punching).
+    pub fn quic_connect(local: SocketAddr, remote: SocketAddr) -> io::Result<Self> {
+        Self::quic(local, Some(remote), true, false)
+    }
+
+    /// QUIC NAT traversal, waiting side: send packets toward `remote` from our
+    /// fixed UDP port so its NAT lets the other bridge's packets in, and accept
+    /// the connection the other side dials. Only one side of a pair dials.
+    pub fn quic_punch(local: SocketAddr, remote: SocketAddr) -> io::Result<Self> {
+        Self::quic(local, Some(remote), false, true)
+    }
+
+    fn quic(
+        local: SocketAddr,
+        remote: Option<SocketAddr>,
+        dial: bool,
+        accepting: bool,
+    ) -> io::Result<Self> {
+        let endpoint = QuicEndpoint::bind(local, accepting)?;
+        let punch = match (remote, dial) {
+            (Some(r), false) => Some(endpoint.start_punching(r, Duration::from_millis(500))),
+            _ => None,
+        };
+        Ok(Self::Quic {
+            endpoint,
+            remote,
+            dial,
+            last_attempt: None,
+            _punch: punch,
+        })
+    }
+
+    /// QUIC with automatic NAT traversal: learn the other bridge's public
+    /// address from a rendezvous server, then punch. Blocks until the other
+    /// bridge shows up (at most `wait`). The bridge with the smaller node id
+    /// dials; the other one punches and accepts.
+    pub fn quic_rendezvous(
+        local: SocketAddr,
+        server: SocketAddr,
+        identity: &Identity,
+        peer: NodeId,
+        wait: Duration,
+    ) -> Result<(Self, Discovery), NatError> {
+        let socket = UdpSocket::bind(local)?;
+        let found = discover(&socket, server, identity, peer, &mut OsRng, wait)?;
+        let dial = identity.node_id().0 < peer.0;
+        let endpoint = QuicEndpoint::from_socket(socket, !dial)?;
+        let punch =
+            (!dial).then(|| endpoint.start_punching(found.peer, Duration::from_millis(500)));
+        let mode = Self::Quic {
+            endpoint,
+            remote: Some(found.peer),
+            dial,
+            last_attempt: None,
+            _punch: punch,
+        };
+        Ok((mode, found))
     }
 
     pub fn connect(addr: SocketAddr) -> Self {
@@ -155,7 +232,8 @@ impl BridgeRunner {
     pub fn tunnel_listen_addr(&self) -> Option<SocketAddr> {
         match &self.tunnel_mode {
             TunnelMode::Listen(l) => l.local_addr().ok(),
-            TunnelMode::Connect { .. } => None,
+            TunnelMode::Quic { endpoint, dial, .. } if !*dial => endpoint.local_addr().ok(),
+            TunnelMode::Connect { .. } | TunnelMode::Quic { .. } => None,
         }
     }
 
@@ -195,9 +273,9 @@ impl BridgeRunner {
         }
     }
 
-    fn new_secure(&self, link: TcpLink, role: Role) -> Option<SecureLink> {
+    fn new_secure(&self, link: Box<dyn Transport>, role: Role) -> Option<SecureLink> {
         SecureLink::new(
-            Box::new(link),
+            link,
             role,
             self.identity.clone(),
             Arc::new(SystemClock),
@@ -213,10 +291,16 @@ impl BridgeRunner {
     }
 
     fn maintain_tunnel(&mut self) {
-        if matches!(self.tunnel_mode, TunnelMode::Listen(_)) {
-            self.maintain_listener();
-        } else {
-            self.maintain_connector();
+        match &self.tunnel_mode {
+            TunnelMode::Listen(_) => self.maintain_listener(),
+            TunnelMode::Connect { .. } => self.maintain_connector(),
+            TunnelMode::Quic { dial, .. } => {
+                if *dial {
+                    self.maintain_quic_dialer();
+                } else {
+                    self.maintain_listener();
+                }
+            }
         }
     }
 
@@ -225,22 +309,30 @@ impl BridgeRunner {
     /// the tunnel; squatters and garbage just time out. An authenticated
     /// tunnel is never displaced by a newcomer.
     fn maintain_listener(&mut self) {
-        let mut accepted = Vec::new();
-        if let TunnelMode::Listen(listener) = &self.tunnel_mode {
-            while let Ok((stream, from)) = listener.accept() {
-                accepted.push((stream, from.ip()));
+        let mut accepted: Vec<(Box<dyn Transport>, IpAddr)> = Vec::new();
+        match &self.tunnel_mode {
+            TunnelMode::Listen(listener) => {
+                while let Ok((stream, from)) = listener.accept() {
+                    if let Ok(link) = TcpLink::from_stream(stream) {
+                        accepted.push((Box::new(link), from.ip()));
+                    }
+                }
             }
+            TunnelMode::Quic { endpoint, .. } => {
+                while let Some((link, from)) = endpoint.try_accept() {
+                    accepted.push((Box::new(link), from.ip()));
+                }
+            }
+            TunnelMode::Connect { .. } => {}
         }
         let ready = self.bridge.tunnel_is_ready();
-        for (stream, ip) in accepted {
+        for (link, ip) in accepted {
             let same_ip = self.pending.iter().filter(|(p, _)| *p == ip).count();
             if ready || self.pending.len() >= MAX_PENDING || same_ip >= MAX_PENDING_PER_IP {
                 continue; // dropping the stream closes it
             }
-            if let Ok(link) = TcpLink::from_stream(stream) {
-                if let Some(secure) = self.new_secure(link, Role::Responder) {
-                    self.pending.push((ip, secure));
-                }
+            if let Some(secure) = self.new_secure(link, Role::Responder) {
+                self.pending.push((ip, secure));
             }
         }
 
@@ -275,7 +367,31 @@ impl BridgeRunner {
         *last_attempt = Some(Instant::now());
         let target = *addr;
         if let Ok(link) = TcpLink::connect(&target, CONNECT_TIMEOUT) {
-            if let Some(secure) = self.new_secure(link, Role::Initiator) {
+            if let Some(secure) = self.new_secure(Box::new(link), Role::Initiator) {
+                self.install(secure);
+            }
+        }
+    }
+
+    fn maintain_quic_dialer(&mut self) {
+        let TunnelMode::Quic {
+            endpoint,
+            remote: Some(target),
+            last_attempt,
+            ..
+        } = &mut self.tunnel_mode
+        else {
+            return;
+        };
+        if self.bridge.tunnel_is_open() {
+            return;
+        }
+        if !last_attempt.is_none_or(|t| t.elapsed() >= RECONNECT_INTERVAL) {
+            return;
+        }
+        *last_attempt = Some(Instant::now());
+        if let Ok(link) = endpoint.connect(*target, CONNECT_TIMEOUT) {
+            if let Some(secure) = self.new_secure(Box::new(link), Role::Initiator) {
                 self.install(secure);
             }
         }

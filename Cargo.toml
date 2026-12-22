@@ -7,12 +7,14 @@ members = [
     "crates/eyabt-bridge",
     "crates/eyabt-transport-tcp",
     "crates/eyabt-secure",
+    "crates/eyabt-transport-quic",
+    "crates/eyabt-nat",
     "crates/eyabt-e2e",
     "crates/eyabt-cli",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.8.0"
 edition = "2021"
 license-file = "LICENSE"
 publish = false
@@ -23,6 +25,13 @@ thiserror = "2"
 sha2 = "0.10"
 ed25519-dalek = { version = "2", features = ["zeroize"] }
 getrandom = "0.2"
+ml-kem = "0.3"
+rand_core = "0.10"
+hmac = "0.12"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.14"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 hkdf = "0.12"
 chacha20poly1305 = "0.10"
@@ -34,4 +43,6 @@ eyabt-transport = { path = "crates/eyabt-transport" }
 eyabt-bridge = { path = "crates/eyabt-bridge" }
 eyabt-transport-tcp = { path = "crates/eyabt-transport-tcp" }
 eyabt-secure = { path = "crates/eyabt-secure" }
+eyabt-transport-quic = { path = "crates/eyabt-transport-quic" }
+eyabt-nat = { path = "crates/eyabt-nat" }
 eyabt-e2e = { path = "crates/eyabt-e2e" }

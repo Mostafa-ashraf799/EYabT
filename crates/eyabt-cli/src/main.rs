@@ -10,20 +10,22 @@
 
 use eyabt_bridge::BridgeConfig;
 use eyabt_cli::{
-    ensure_loopback_or_allowed, load_or_create, parse_node_id_hex, BridgeRunner, NodeClient,
-    TunnelMode,
+    ensure_loopback_or_allowed, load_or_create, parse_node_id_hex, BridgeRunner, NodeClient, OsRng,
+    SystemClock, TunnelMode,
 };
+use eyabt_nat::{Limits, Rendezvous};
 use eyabt_secure::SecureConfig;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-eyabt-cli — EYabT demo node and bridge (v0.3: the bridge tunnel is encrypted)
+eyabt-cli — EYabT demo node and bridge (the bridge tunnel is encrypted)
 
 USAGE:
   eyabt-cli id --identity-file FILE
@@ -31,6 +33,12 @@ USAGE:
                    (--tunnel-listen ADDR | --tunnel-connect ADDR)
                    (--tunnel-peer ID | --tunnel-any-peer) [options]
   eyabt-cli node --identity-file FILE --connect ADDR [options]
+  eyabt-cli rendezvous --listen ADDR [--run-secs N]
+
+RENDEZVOUS:
+  A small public UDP server that tells two bridges each other's public address,
+  only when both ask for each other. It is not trusted: the tunnel still
+  authenticates the pinned peer. It does see who asks for whom.
 
 ID:
   Prints this node's ID (creating the identity file on first use). Share the
@@ -43,6 +51,15 @@ BRIDGE OPTIONS:
   --tunnel-any-peer      accept any remote bridge that authenticates (encrypted, but
                          you do not know WHO is on the other end)
   --local-listen ADDR    where local neighbours connect        [127.0.0.1:7001]
+  --tunnel-transport T   tcp (default) or quic (UDP, better through NATs)
+  --tunnel-punch ADDR    QUIC NAT traversal, with --tunnel-listen: keep sending packets to
+                         ADDR (the other bridge's public address) so our NAT lets it in;
+                         the other bridge then uses --tunnel-connect to us
+  --tunnel-rendezvous ADDR
+                         automatic NAT traversal (QUIC): meet the pinned --tunnel-peer
+                         at this rendezvous server; replaces listen/connect/punch
+  --tunnel-local ADDR    UDP address to use with --tunnel-rendezvous [0.0.0.0:0]
+  --rendezvous-wait N    how long to wait for the other bridge, seconds [60]
   --tunnel-listen ADDR   wait for the remote bridge on ADDR
   --tunnel-connect ADDR  connect to the remote bridge at ADDR
   --allow-broadcast      also carry broadcast frames over the tunnel
@@ -66,6 +83,7 @@ fn main() -> ExitCode {
         Some("bridge") => run_bridge(&args[1..]),
         Some("node") => run_node(&args[1..]),
         Some("id") => run_id(&args[1..]),
+        Some("rendezvous") => run_rendezvous(&args[1..]),
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -157,6 +175,11 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
             "run-secs",
             "identity-file",
             "tunnel-peer",
+            "tunnel-transport",
+            "tunnel-punch",
+            "tunnel-rendezvous",
+            "tunnel-local",
+            "rendezvous-wait",
         ],
     )?;
 
@@ -181,8 +204,13 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
     let (identity, created) = load_or_create(Path::new(identity_path))?;
     let identity = Arc::new(identity);
 
+    let mut pinned_peer = None;
     let secure_config = match (flags.one("tunnel-peer")?, flags.has("tunnel-any-peer")) {
-        (Some(hex), false) => SecureConfig::pinned(parse_node_id_hex(hex)?),
+        (Some(hex), false) => {
+            let peer = parse_node_id_hex(hex)?;
+            pinned_peer = Some(peer);
+            SecureConfig::pinned(peer)
+        }
         (None, true) => SecureConfig::any_peer(),
         _ => {
             return Err("give exactly one of --tunnel-peer ID or --tunnel-any-peer".into());
@@ -190,12 +218,87 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
     };
 
     // The tunnel is encrypted, so it may cross the internet: no loopback check.
-    let tunnel = match (flags.one("tunnel-listen")?, flags.one("tunnel-connect")?) {
+    let rendezvous = flags.one("tunnel-rendezvous")?;
+    let default_transport = if rendezvous.is_some() { "quic" } else { "tcp" };
+    let quic = match flags.one("tunnel-transport")?.unwrap_or(default_transport) {
+        "tcp" => false,
+        "quic" => true,
+        other => return Err(format!("--tunnel-transport: '{other}' is not tcp or quic")),
+    };
+    let punch = flags.one("tunnel-punch")?;
+    if punch.is_some() && !quic {
+        return Err("--tunnel-punch needs --tunnel-transport quic".into());
+    }
+    if rendezvous.is_none() && (flags.has("tunnel-local") || flags.has("rendezvous-wait")) {
+        return Err("--tunnel-local and --rendezvous-wait need --tunnel-rendezvous".into());
+    }
+    let listen_or_connect = (flags.one("tunnel-listen")?, flags.one("tunnel-connect")?);
+    let tunnel = match listen_or_connect {
+        _ if rendezvous.is_some() => {
+            let server = parse_addr(rendezvous.unwrap_or_default(), "--tunnel-rendezvous")?;
+            if listen_or_connect != (None, None) || punch.is_some() || !quic {
+                return Err(
+                    "--tunnel-rendezvous is QUIC only and replaces --tunnel-listen, \
+                     --tunnel-connect and --tunnel-punch"
+                        .into(),
+                );
+            }
+            let peer =
+                pinned_peer.ok_or("--tunnel-rendezvous needs --tunnel-peer ID (who to meet)")?;
+            let local = match flags.one("tunnel-local")? {
+                Some(a) => parse_addr(a, "--tunnel-local")?,
+                None if server.is_ipv4() => SocketAddr::from(([0, 0, 0, 0], 0)),
+                None => SocketAddr::from(([0u16; 8], 0)),
+            };
+            let wait = parse_secs(
+                flags.one("rendezvous-wait")?.unwrap_or("60"),
+                "--rendezvous-wait",
+            )?;
+            println!("waiting at rendezvous {server} for {peer} ...");
+            let (mode, found) = TunnelMode::quic_rendezvous(
+                local,
+                server,
+                &identity,
+                peer,
+                Duration::from_secs(wait),
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "rendezvous done: we are {} and the other bridge is {}",
+                found.public, found.peer
+            );
+            mode
+        }
         (Some(listen), None) => {
             let addr = parse_addr(listen, "--tunnel-listen")?;
-            TunnelMode::listen(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?
+            let mode = match (quic, punch) {
+                (true, Some(remote)) => {
+                    TunnelMode::quic_punch(addr, parse_addr(remote, "--tunnel-punch")?)
+                }
+                (true, None) => TunnelMode::quic_listen(addr),
+                (false, _) => TunnelMode::listen(addr),
+            };
+            mode.map_err(|e| format!("cannot listen on {addr}: {e}"))?
         }
-        (None, Some(connect)) => TunnelMode::connect(parse_addr(connect, "--tunnel-connect")?),
+        (None, Some(connect)) => {
+            let remote = parse_addr(connect, "--tunnel-connect")?;
+            if punch.is_some() {
+                return Err(
+                    "--tunnel-punch goes with --tunnel-listen, not --tunnel-connect".into(),
+                );
+            }
+            if quic {
+                let local: SocketAddr = if remote.is_ipv4() {
+                    SocketAddr::from(([0, 0, 0, 0], 0))
+                } else {
+                    SocketAddr::from(([0u16; 8], 0))
+                };
+                TunnelMode::quic_connect(local, remote)
+                    .map_err(|e| format!("cannot open a UDP socket: {e}"))?
+            } else {
+                TunnelMode::connect(remote)
+            }
+        }
         _ => return Err("give exactly one of --tunnel-listen or --tunnel-connect".into()),
     };
 
@@ -264,6 +367,31 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn run_rendezvous(args: &[String]) -> Result<(), String> {
+    let flags = Flags::parse(args, &[], &["listen", "run-secs"])?;
+    let addr = parse_addr(
+        flags.one("listen")?.ok_or("--listen is required")?,
+        "--listen",
+    )?;
+    let socket = UdpSocket::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    let run_for = flags
+        .one("run-secs")?
+        .map(|s| parse_secs(s, "--run-secs"))
+        .transpose()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Some(secs) = run_for {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(secs));
+            stop.store(true, Ordering::SeqCst);
+        });
+    }
+    println!("rendezvous server on udp {addr}");
+    Rendezvous::new(&mut OsRng, Limits::default())
+        .serve(&socket, &SystemClock, &stop)
+        .map_err(|e| e.to_string())
 }
 
 fn run_node(args: &[String]) -> Result<(), String> {

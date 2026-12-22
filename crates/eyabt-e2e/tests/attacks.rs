@@ -804,11 +804,15 @@ fn a_low_order_ephemeral_key_is_refused() {
     let mut eph = [0u8; 32];
     eph[0] = 1;
     let echo = [0u8; 32];
+    // A well-formed ML-KEM key, taken from one of Mallory's own real hellos.
+    let real = w.mallory.e2e.request_hello(&h, &mut CounterRng(7)).unwrap();
+    let pq = real[real.len() - 1184..].to_vec();
     let mut msg = b"eyabt-e2e-hello-v1".to_vec();
     msg.extend_from_slice(&canon);
     msg.push(HELLO_REQUEST);
     msg.extend_from_slice(&eph);
     msg.extend_from_slice(&echo);
+    msg.extend_from_slice(&pq);
     let sig = w.mallory.id.sign(&msg);
 
     let mut payload = vec![HELLO_REQUEST];
@@ -816,6 +820,7 @@ fn a_low_order_ephemeral_key_is_refused() {
     payload.extend_from_slice(&eph);
     payload.extend_from_slice(&echo);
     payload.extend_from_slice(&sig);
+    payload.extend_from_slice(&pq);
 
     let reply_h = control(&w.bob, w.mallory.id.node_id());
     assert_eq!(

@@ -7,7 +7,9 @@ use chacha20poly1305::{ChaCha20Poly1305, Key as AeadKey, Nonce};
 use eyabt_core::{node_id_from_public_key, verify, Clock, DedupCache, Identity, Rng};
 use eyabt_proto::{encode, Destination, Frame, Header, NodeId, PayloadType, MAX_PAYLOAD_LEN};
 use hkdf::Hkdf;
-use sha2::Sha256;
+use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
+use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768, Seed};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use thiserror::Error;
@@ -31,7 +33,36 @@ const TAG_LEN: usize = 16;
 /// Bytes added to a plaintext by sealing (unicast adds the AEAD tag too).
 pub const OVERHEAD: usize = ENVELOPE_LEN + TAG_LEN;
 /// kind(1) announcement ephemeral(32) echo(32) signature(64)
-const HELLO_LEN: usize = 1 + ANNOUNCE_LEN + 32 + 32 + 64;
+const HELLO_BASE_LEN: usize = 1 + ANNOUNCE_LEN + 32 + 32 + 64;
+/// ML-KEM-768 sizes (FIPS 203): encapsulation key and ciphertext.
+const KEM_EK_LEN: usize = 1184;
+const KEM_CT_LEN: usize = 1088;
+/// A request ends with our ML-KEM encapsulation key, a reply with the ciphertext.
+const HELLO_REQUEST_LEN: usize = HELLO_BASE_LEN + KEM_EK_LEN;
+const HELLO_REPLY_LEN: usize = HELLO_BASE_LEN + KEM_CT_LEN;
+const KEM_BINDING_DOMAIN: &[u8] = b"eyabt-e2e-kem-binding-v1";
+
+/// Lets the injected `Rng` drive the ML-KEM library.
+struct KemRng<'a>(&'a mut dyn Rng);
+
+impl rand_core::TryRng for KemRng<'_> {
+    type Error = core::convert::Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.0.fill_bytes(&mut b);
+        Ok(u32::from_le_bytes(b))
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.0.fill_bytes(&mut b);
+        Ok(u64::from_le_bytes(b))
+    }
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.fill_bytes(dst);
+        Ok(())
+    }
+}
+impl rand_core::TryCryptoRng for KemRng<'_> {}
 /// How far a frame's `created_at` may be ahead of our clock.
 pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 const REPLAY_CAPACITY: usize = 65_536;
@@ -100,6 +131,8 @@ pub struct HelloOutcome {
 struct Pending {
     secret: StaticSecret,
     public: [u8; 32],
+    kem: DecapsulationKey<MlKem768>,
+    kem_ek: Vec<u8>,
     at: u64,
 }
 
@@ -190,8 +223,8 @@ impl E2e {
         let mut st = lock(&self.state);
         st.pending
             .retain(|_, p| now.saturating_sub(p.at) < PENDING_TTL_SECS);
-        let public = match st.pending.get(&peer) {
-            Some(p) => p.public,
+        let (public, kem_ek) = match st.pending.get(&peer) {
+            Some(p) => (p.public, p.kem_ek.clone()),
             None => {
                 if st.pending.len() >= MAX_PENDING {
                     let oldest = st.pending.iter().min_by_key(|(_, p)| p.at).map(|(k, _)| *k);
@@ -201,19 +234,23 @@ impl E2e {
                 }
                 let secret = fresh_secret(rng)?;
                 let public = PublicKey::from(&secret).to_bytes();
+                let kem = fresh_kem(rng)?;
+                let kem_ek = kem.encapsulation_key().to_bytes().to_vec();
                 st.pending.insert(
                     peer,
                     Pending {
                         secret,
                         public,
+                        kem,
+                        kem_ek: kem_ek.clone(),
                         at: now,
                     },
                 );
-                public
+                (public, kem_ek)
             }
         };
         drop(st);
-        self.build_hello(header, HELLO_REQUEST, &public, &[0u8; 32])
+        self.build_hello(header, HELLO_REQUEST, &public, &[0u8; 32], &kem_ek)
     }
 
     /// Process a received Hello (request or reply).
@@ -254,13 +291,21 @@ impl E2e {
                     .sessions
                     .values()
                     .find(|s| s.peer == peer && !s.initiated_by_us && s.offer_in == hello.eph)
-                    .map(|s| s.offer_out);
-                let ours = match repeat {
-                    Some(public) => public,
+                    .map(|s| (s.offer_out, s.kem_ct.clone()));
+                let (ours, ct) = match repeat {
+                    Some(same) => same,
                     None => {
                         let secret = fresh_secret(rng)?;
                         let public = PublicKey::from(&secret).to_bytes();
-                        let session = self.derive_session(
+                        // The hello is signed, so only a real peer reaches this point.
+                        let ek_bytes: [u8; KEM_EK_LEN] =
+                            hello.pq[..].try_into().map_err(|_| E2eError::Malformed)?;
+                        let ek = EncapsulationKey::<MlKem768>::new(&ek_bytes.into())
+                            .map_err(|_| E2eError::Malformed)?;
+                        let (ct, ss) = ek.encapsulate_with_rng(&mut KemRng(rng));
+                        let ss: Zeroizing<[u8; 32]> = Zeroizing::new(ss.into());
+                        let ct = ct.to_vec();
+                        let mut session = self.derive_session(
                             &mut st,
                             false,
                             peer,
@@ -270,13 +315,15 @@ impl E2e {
                             &hello.keys_agreement,
                             hello.eph,
                             public,
+                            (&ss, kem_binding(&hello.pq, &ct)),
                             now,
                         )?;
+                        session.kem_ct = ct.clone();
                         insert_session(&mut st, session);
-                        public
+                        (public, ct)
                     }
                 };
-                Some(self.build_hello(reply_header, HELLO_REPLY, &ours, &hello.eph)?)
+                Some(self.build_hello(reply_header, HELLO_REPLY, &ours, &hello.eph, &ct)?)
             }
             _ => {
                 let pending = st.pending.get(&peer).ok_or(E2eError::NoPendingOffer)?;
@@ -285,6 +332,11 @@ impl E2e {
                 }
                 let secret = pending.secret.clone();
                 let ours = pending.public;
+                let ct: [u8; KEM_CT_LEN] =
+                    hello.pq[..].try_into().map_err(|_| E2eError::Malformed)?;
+                let ss: Zeroizing<[u8; 32]> =
+                    Zeroizing::new(pending.kem.decapsulate(&ct.into()).into());
+                let binding = kem_binding(&pending.kem_ek, &ct);
                 let session = self.derive_session(
                     &mut st,
                     true,
@@ -295,6 +347,7 @@ impl E2e {
                     &hello.keys_agreement,
                     ours,
                     hello.eph,
+                    (&ss, binding),
                     now,
                 )?;
                 st.pending.remove(&peer);
@@ -320,6 +373,7 @@ impl E2e {
         their_static: &[u8; 32],
         eph_initiator: [u8; 32],
         eph_responder: [u8; 32],
+        kem: (&[u8; 32], [u8; 32]),
         now: u64,
     ) -> Result<Session, E2eError> {
         let their_eph_pk = PublicKey::from(*their_eph);
@@ -340,10 +394,13 @@ impl E2e {
         if !(dh1.was_contributory() && dh2.was_contributory() && dh3.was_contributory()) {
             return Err(E2eError::WeakKey);
         }
-        let mut ikm = Zeroizing::new([0u8; 96]);
+        // Hybrid: the root needs all three DH results AND the ML-KEM secret, so an
+        // attacker must break both X25519 and ML-KEM to learn it.
+        let mut ikm = Zeroizing::new([0u8; 128]);
         ikm[..32].copy_from_slice(dh1.as_bytes());
         ikm[32..64].copy_from_slice(dh2.as_bytes());
-        ikm[64..].copy_from_slice(dh3.as_bytes());
+        ikm[64..96].copy_from_slice(dh3.as_bytes());
+        ikm[96..].copy_from_slice(kem.0);
 
         let (initiator, responder) = if we_initiated {
             (self.node_id(), peer)
@@ -357,6 +414,7 @@ impl E2e {
         info.extend_from_slice(ROOT_DOMAIN);
         info.extend_from_slice(&eph_initiator);
         info.extend_from_slice(&eph_responder);
+        info.extend_from_slice(&kem.1);
 
         let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm[..]);
         let mut okm = Zeroizing::new([0u8; 80]);
@@ -396,18 +454,19 @@ impl E2e {
         kind: u8,
         eph: &[u8; 32],
         echo: &[u8; 32],
+        pq: &[u8],
     ) -> Result<Vec<u8>, E2eError> {
         let canon = canonical_header(header)?;
         let signature = self
             .identity
-            .sign(&hello_sig_message(&canon, kind, eph, echo));
-        let mut out = Vec::with_capacity(HELLO_LEN);
+            .sign(&hello_sig_message(&canon, kind, eph, echo, pq));
+        let mut out = Vec::with_capacity(HELLO_REQUEST_LEN);
         out.push(kind);
         out.extend_from_slice(&self.announcement());
         out.extend_from_slice(eph);
         out.extend_from_slice(echo);
         out.extend_from_slice(&signature);
-        debug_assert_eq!(out.len(), HELLO_LEN);
+        out.extend_from_slice(pq);
         Ok(out)
     }
 
@@ -621,14 +680,40 @@ fn sig_message(canon: &[u8], mode: u8, aux: &[u8; 32], body: &[u8]) -> Vec<u8> {
     m
 }
 
-fn hello_sig_message(canon: &[u8], kind: u8, eph: &[u8; 32], echo: &[u8; 32]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(HELLO_DOMAIN.len() + canon.len() + 65);
+fn hello_sig_message(
+    canon: &[u8],
+    kind: u8,
+    eph: &[u8; 32],
+    echo: &[u8; 32],
+    pq: &[u8],
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(HELLO_DOMAIN.len() + canon.len() + 65 + pq.len());
     m.extend_from_slice(HELLO_DOMAIN);
     m.extend_from_slice(canon);
     m.push(kind);
     m.extend_from_slice(eph);
     m.extend_from_slice(echo);
+    m.extend_from_slice(pq);
     m
+}
+
+/// Ties the root secret to the exact ML-KEM key and ciphertext exchanged.
+fn kem_binding(ek: &[u8], ct: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(KEM_BINDING_DOMAIN);
+    h.update(ek);
+    h.update(ct);
+    h.finalize().into()
+}
+
+fn fresh_kem(rng: &mut dyn Rng) -> Result<DecapsulationKey<MlKem768>, E2eError> {
+    let mut seed_bytes = Zeroizing::new([0u8; 64]);
+    rng.fill_bytes(&mut seed_bytes[..]);
+    if seed_bytes.iter().all(|b| *b == 0) {
+        return Err(E2eError::Crypto);
+    }
+    let seed = Seed::from(*seed_bytes);
+    Ok(DecapsulationKey::<MlKem768>::from_seed(seed))
 }
 
 fn aad(canon: &[u8], sender_key: &[u8; 32], aux: &[u8; 32]) -> Vec<u8> {
@@ -644,6 +729,8 @@ struct Hello {
     eph: [u8; 32],
     echo: [u8; 32],
     keys_agreement: [u8; 32],
+    /// Request: ML-KEM encapsulation key. Reply: ML-KEM ciphertext.
+    pq: Vec<u8>,
 }
 
 /// Stateless check of a Hello: well-formed, the announcement belongs to the
@@ -651,12 +738,17 @@ struct Hello {
 fn parse_hello(header: &Header, payload: &[u8]) -> Result<Hello, E2eError> {
     if header.payload_type != PayloadType::Control
         || !matches!(header.destination, Destination::Node(_))
-        || payload.len() != HELLO_LEN
+        || payload.is_empty()
     {
         return Err(E2eError::Malformed);
     }
     let kind = payload[0];
-    if kind != HELLO_REQUEST && kind != HELLO_REPLY {
+    let want = match kind {
+        HELLO_REQUEST => HELLO_REQUEST_LEN,
+        HELLO_REPLY => HELLO_REPLY_LEN,
+        _ => return Err(E2eError::Malformed),
+    };
+    if payload.len() != want {
         return Err(E2eError::Malformed);
     }
     let announcement = KeyAnnouncement::parse(&payload[1..1 + ANNOUNCE_LEN])?;
@@ -666,7 +758,8 @@ fn parse_hello(header: &Header, payload: &[u8]) -> Result<Hello, E2eError> {
     let rest = &payload[1 + ANNOUNCE_LEN..];
     let eph: [u8; 32] = rest[..32].try_into().map_err(|_| E2eError::Malformed)?;
     let echo: [u8; 32] = rest[32..64].try_into().map_err(|_| E2eError::Malformed)?;
-    let signature: [u8; 64] = rest[64..].try_into().map_err(|_| E2eError::Malformed)?;
+    let signature: [u8; 64] = rest[64..128].try_into().map_err(|_| E2eError::Malformed)?;
+    let pq = rest[128..].to_vec();
     let echo_is_zero = echo.iter().all(|b| *b == 0);
     if eph.iter().all(|b| *b == 0) || (kind == HELLO_REQUEST) != echo_is_zero {
         return Err(E2eError::Malformed);
@@ -674,7 +767,7 @@ fn parse_hello(header: &Header, payload: &[u8]) -> Result<Hello, E2eError> {
     let canon = canonical_header(header)?;
     verify(
         &announcement.keys.signing,
-        &hello_sig_message(&canon, kind, &eph, &echo),
+        &hello_sig_message(&canon, kind, &eph, &echo, &pq),
         &signature,
     )
     .map_err(|_| E2eError::BadSignature)?;
@@ -683,6 +776,7 @@ fn parse_hello(header: &Header, payload: &[u8]) -> Result<Hello, E2eError> {
         eph,
         echo,
         keys_agreement: announcement.keys.agreement,
+        pq,
     })
 }
 
@@ -739,5 +833,46 @@ pub fn admit(header: &Header, payload: &[u8]) -> bool {
         PayloadType::Message => verify_envelope(header, payload).is_ok(),
         PayloadType::Control => parse_hello(header, payload).is_ok(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use eyabt_core::ManualClock;
+
+    /// Same DH inputs, same transcript; only the ML-KEM secret differs. The root
+    /// (and so the session id) must differ: the KEM secret really feeds the key.
+    #[test]
+    fn the_ml_kem_secret_changes_the_session_root() {
+        let me = Arc::new(Identity::from_seed(&[1; 32]));
+        let peer_id = Identity::from_seed(&[2; 32]);
+        let e2e = E2e::new(me, Arc::new(ManualClock::new(1_000)));
+        let peer_static = StaticSecret::from([9u8; 32]);
+        let peer_static_pub = PublicKey::from(&peer_static).to_bytes();
+        let my_eph = StaticSecret::from([4u8; 32]);
+        let their_eph = PublicKey::from(&StaticSecret::from([5u8; 32])).to_bytes();
+        let mut st = lock(&e2e.state);
+        let mut derive = |ss: [u8; 32]| {
+            e2e.derive_session(
+                &mut st,
+                true,
+                peer_id.node_id(),
+                &my_eph,
+                &e2e.agreement,
+                &their_eph,
+                &peer_static_pub,
+                PublicKey::from(&my_eph).to_bytes(),
+                their_eph,
+                (&ss, [7u8; 32]),
+                1_000,
+            )
+            .map(|s| s.id)
+        };
+        let a = derive([1u8; 32]).unwrap();
+        let a_again = derive([1u8; 32]).unwrap();
+        let b = derive([2u8; 32]).unwrap();
+        assert_eq!(a, a_again);
+        assert_ne!(a, b);
     }
 }

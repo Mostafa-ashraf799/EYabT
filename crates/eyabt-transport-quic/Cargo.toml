@@ -1,0 +1,15 @@
+[package]
+name = "eyabt-transport-quic"
+description = "QUIC transport adapter for EYabT (reliable, congestion-controlled, NAT-friendly)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+eyabt-transport.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+tokio.workspace = true

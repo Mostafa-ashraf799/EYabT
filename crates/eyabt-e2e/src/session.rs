@@ -83,6 +83,9 @@ pub(crate) struct Session {
     pub(crate) offer_in: [u8; 32],
     pub(crate) offer_out: [u8; 32],
     pub(crate) initiated_by_us: bool,
+    /// The ML-KEM ciphertext we answered with (responder side), so a repeated
+    /// request gets a byte-identical reply.
+    pub(crate) kem_ct: Vec<u8>,
     send: Chain,
     recv: Chain,
     skipped: BTreeMap<u64, Key>,
@@ -110,6 +113,7 @@ impl Session {
             offer_in,
             offer_out,
             initiated_by_us,
+            kem_ct: Vec::new(),
             send: Chain::new(send),
             recv: Chain::new(recv),
             skipped: BTreeMap::new(),

@@ -31,11 +31,12 @@ eyabt/
 │   │   └── src/{lib.rs, link.rs, caps.rs}
 │   │
 │   ├── eyabt-bridge/             # جسر بين جزيرتين بعيدتين عبر النفق (إنترنت)  ✅
+│   ├── eyabt-transport-quic/     # نفق QUIC + NAT punch  ✅
+│   ├── eyabt-nat/                # rendezvous + NAT punch  ✅
 │   ├── eyabt-secure/             # تشفير الوصلة: Noise XX + هوية Ed25519  ✅
 │   ├── eyabt-e2e/                # توقيع كل حزمة + تشفير end-to-end  ✅
 │   ├── eyabt-transport-tcp/      # أول Adapter: LAN/TCP  ✅ (موجود)
-│   ├── eyabt-transport-quic/     # QUIC: internet + cellular + satellite
-│   ├── eyabt-nat/                # NAT traversal (hole punching) + relay
+│   ├── eyabt-relay/              # relay لو الـ punch فشل (لسه)
 │   ├── eyabt-dht/                # اكتشاف عالمي (Kademlia-like)
 │   ├── eyabt-sim/                # simulator لاختبار ملايين العقد
 │   ├── eyabt-ffi/                # C ABI ثابتة (الـ unsafe هنا بس)

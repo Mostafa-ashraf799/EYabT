@@ -64,7 +64,7 @@
 
 **حدود معروفة:** الوسيط (الجسر) لسه بيشوف الـ header. مفيش تشفير end-to-end ولا توقيع لكل Frame.
 
-## End-to-end layer v2 (توقيع + جلسات بـ forward secrecy)
+## End-to-end layer v3 (توقيع + جلسات hybrid: X25519 + ML-KEM-768)
 
 بتحمي المسار كله، مش وصلة واحدة. **v2 بتشيل التشفير الثابت (mode 1) خالص**، كل رسالة unicast بتتشفّر جوه جلسة.
 
@@ -83,13 +83,15 @@
 
 **التوقيع** على `"eyabt-e2e-sig-v1" || canonical_header || mode || aux || body`. الـ `canonical_header` هو الـ header المشفّر بالـ codec بعد تصفير `hop_limit` وبـ `payload_len = 0`. ولازم `SHA-256("eyabt-node-id-v1" || sender_key) == header.source`.
 
-### Hello (Control frame، unicast، 258 بايت)
+### Hello (Control frame، unicast)
 
-`kind(1) || announcement(129) || eph(32) || echo(32) || signature(64)`
+`kind(1) || announcement(129) || eph(32) || echo(32) || signature(64) || pq`
+
+- `pq`: في الطلب = ML-KEM-768 encapsulation key (**1184 بايت**، يعني الطلب 1442 بايت). في الرد = ML-KEM-768 ciphertext (**1088 بايت**، يعني الرد 1346 بايت). أي طول تاني = رفض. مفتاح مش سليم التشفير = رفض بعد التحقق من التوقيع.
 
 - `kind`: 1 طلب، 2 رد. `eph`: مفتاح X25519 مؤقت (مرفوض لو كله أصفار). `echo`: في الرد = الـ `eph` اللي بيرد عليه، وفي الطلب أصفار إجباري.
 - `announcement` = `version(1) || ed25519_pub(32) || x25519_pub(32) || signature(64)`، التوقيع على `"eyabt-e2e-keybind-v1" || ed_pub || x_pub`. لازم يطابق `header.source`.
-- `signature` على `"eyabt-e2e-hello-v1" || canonical_header || kind || eph || echo` (يعني مربوطة بالـ header: packet_id والتوقيت والمصدر والوجهة).
+- `signature` على `"eyabt-e2e-hello-v1" || canonical_header || kind || eph || echo || pq` (يعني مربوطة بالـ header: packet_id والتوقيت والمصدر والوجهة).
 - X25519 الثابت للعقدة مشتق من الهوية: `SHA-256("eyabt-derive-key-v1" || len(ctx) || ctx || seed)`، ctx = `"e2e-x25519-v1"`.
 
 ### تأسيس الجلسة (3DH)
@@ -97,7 +99,7 @@
 الـ initiator (مرسل الطلب) I، الـ responder R. كل واحد بيعمل `eph` جديد. المفاتيح الثابتة `s`. القيم:
 `dh1 = X25519(e_I, e_R)`، `dh2 = X25519(e_I, s_R)`، `dh3 = X25519(s_I, e_R)`. أي ناتج غير مساهم (low-order) = رفض.
 
-`okm(80) = HKDF-SHA256(salt = id_I || id_R, ikm = dh1 || dh2 || dh3, info = "eyabt-e2e-root-v1" || e_I || e_R)` → `session_id = okm[0..16]`، `ck_I→R = okm[16..48]`، `ck_R→I = okm[48..80]`.
+الـ responder بيعمل `(ct, ss) = ML-KEM-768.Encaps(ek_I)` والـ initiator بيعمل `ss = Decaps(dk_I, ct)`. `okm(80) = HKDF-SHA256(salt = id_I || id_R, ikm = dh1 || dh2 || dh3 || ss, info = "eyabt-e2e-root-v1" || e_I || e_R || SHA-256("eyabt-e2e-kem-binding-v1" || ek_I || ct))`. يعني لازم المهاجم يكسر X25519 **و** ML-KEM مع بعض → `session_id = okm[0..16]`، `ck_I→R = okm[16..48]`، `ck_R→I = okm[48..80]`.
 
 الـ responder بيبني الجلسة أول ما يستقبل الطلب (ويرد). الـ initiator بيكمّلها لما يوصله رد بـ `echo` بيطابق عرضه المعلّق (60 ثانية، ويتعاد استخدامه في إعادة المحاولة). طلب مكرر بنفس `eph` بياخد نفس الرد من غير جلسة زيادة.
 
@@ -120,3 +122,20 @@
 ### حدود معروفة
 
 الـ ratchet أحادي الاتجاه داخل الجلسة: مفتاح سلسلة حالي مسروق بيكشف الرسايل لحد الجلسة الجاية (تجديد كل 10 دقايق)، ومفيش DH ratchet كامل. مفيش مكوّن post-quantum. الـ header (المصدر والوجهة والتوقيت والحجم) ظاهر للجسور.
+
+## Rendezvous protocol v1 (UDP، منفصل عن Frame)
+
+كل datagram: `"EYNR" || version=1 || type || nonce(8)` وبعدها الجسم. big-endian. الأطوال ثابتة، وأي طول تاني = تجاهل.
+
+| type | الاتجاه | الجسم | الطول الكلي |
+|---|---|---|---|
+| 1 HELLO | عميل → سيرفر | أصفار | 256 |
+| 2 COOKIE | سيرفر → عميل | cookie(24) = window(8) \|\| HMAC-SHA256[..16] | 38 |
+| 3 REGISTER | عميل → سيرفر | cookie(24) \|\| public_key(32) \|\| want(32) \|\| signature(64) \|\| أصفار | 256 |
+| 4 WAIT | سيرفر → عميل | addr(19) | 33 |
+| 5 PEER | سيرفر → الطرفين | your_addr(19) \|\| peer_addr(19) \|\| peer_id(32) | 84 |
+
+- `addr` = `family(4|6) || ip(16, IPv4 متكمّل بأصفار) || port(2)`.
+- التوقيع على `"eyabt-rendezvous-register-v1" || nonce || cookie || public_key || want`.
+- `window = unix_time / 60`، والسيرفر بيقبل النافذة الحالية واللي قبلها.
+- PEER بيتبعت بس لما الطرفين يطلبوا بعض.
