@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-EYabT-1.0
-use super::wire::{register_message, Message, COOKIE_LEN};
+use super::wire::{register_message, report_message, Message, COOKIE_LEN};
 use super::*;
 use eyabt_core::{Clock, Identity, Rng};
 use std::net::{SocketAddr, UdpSocket};
@@ -63,6 +63,13 @@ fn decode(out: &[(SocketAddr, Vec<u8>)], to: SocketAddr) -> Message {
     Message::decode(bytes).unwrap()
 }
 
+fn token_of(m: &Message) -> [u8; 16] {
+    match m {
+        Message::Peer { token, .. } => *token,
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn addresses_are_exchanged_only_on_mutual_interest() {
     let mut s = server();
@@ -86,7 +93,8 @@ fn addresses_are_exchanged_only_on_mutual_interest() {
             nonce: 9,
             yours: ba,
             peer: aa,
-            peer_id: a.node_id().0
+            peer_id: a.node_id().0,
+            token: token_of(&decode(&out, ba)),
         }
     );
     assert_eq!(
@@ -95,7 +103,8 @@ fn addresses_are_exchanged_only_on_mutual_interest() {
             nonce: 7,
             yours: aa,
             peer: ba,
-            peer_id: b.node_id().0
+            peer_id: b.node_id().0,
+            token: token_of(&decode(&out, ba)),
         }
     );
 }
@@ -160,6 +169,7 @@ fn the_registry_is_bounded_and_entries_expire() {
         max_entries: 3,
         max_per_ip: 2,
         verifies_per_sec: 1_000,
+        relay: None,
     };
     let mut s = Rendezvous::new(&mut Seq(3), limits);
     let target = id(99);
@@ -228,12 +238,16 @@ impl Drop for Running {
 }
 
 fn run_server() -> Running {
+    run_server_with(None)
+}
+
+fn run_server_with(relay: Option<RelayLimits>) -> Running {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let handle = thread::spawn(move || {
-        server().serve(&socket, &Now, &flag).unwrap();
+        relay_server(relay).serve(&socket, &Now, &flag).unwrap();
     });
     Running {
         addr,
@@ -298,4 +312,200 @@ fn discovery_reports_why_it_failed() {
         Duration::from_millis(700),
     );
     assert!(matches!(r, Err(NatError::ServerSilent)), "{r:?}");
+}
+
+fn report(
+    who: &Identity,
+    want: &Identity,
+    cookie: [u8; COOKIE_LEN],
+    nonce: u64,
+    ok: bool,
+) -> Vec<u8> {
+    let public_key = who.public_key();
+    let want = want.node_id().0;
+    Message::Report {
+        nonce,
+        cookie,
+        public_key,
+        want,
+        direct_ok: ok,
+        signature: who.sign(&report_message(nonce, &cookie, &public_key, &want, ok)),
+    }
+    .encode()
+}
+
+fn relay_server(limits: Option<RelayLimits>) -> Rendezvous {
+    Rendezvous::new(
+        &mut Seq(3),
+        Limits {
+            relay: limits,
+            ..Limits::default()
+        },
+    )
+}
+
+struct Pair {
+    a: Identity,
+    b: Identity,
+    aa: SocketAddr,
+    ba: SocketAddr,
+}
+
+/// Register both, then report. Returns the verdict sent to each.
+fn verdict(s: &mut Rendezvous, p: &Pair, a_ok: bool, b_ok: bool) -> (u8, u8) {
+    let ca = cookie_for(s, p.aa, 100);
+    let cb = cookie_for(s, p.ba, 100);
+    s.handle(&register(&p.a, &p.b, ca, 1), p.aa, 100);
+    s.handle(&register(&p.b, &p.a, cb, 2), p.ba, 100);
+    let first = s.handle(&report(&p.a, &p.b, ca, 1, a_ok), p.aa, 100);
+    assert!(first.is_empty(), "no verdict until both answered");
+    let out = s.handle(&report(&p.b, &p.a, cb, 2, b_ok), p.ba, 100);
+    let route = |to| match decode(&out, to) {
+        Message::Route { route, .. } => route,
+        other => panic!("{other:?}"),
+    };
+    (route(p.aa), route(p.ba))
+}
+
+fn pair(n: u8) -> Pair {
+    Pair {
+        a: id(n),
+        b: id(n + 1),
+        aa: addr(n, 1000),
+        ba: addr(n + 1, 2000),
+    }
+}
+
+#[test]
+fn both_sides_get_the_same_verdict() {
+    let p = pair(1);
+    let relay = Some(RelayLimits::default());
+    assert_eq!(verdict(&mut relay_server(relay), &p, true, true), (1, 1));
+    assert_eq!(verdict(&mut relay_server(relay), &p, true, false), (2, 2));
+    assert_eq!(verdict(&mut relay_server(relay), &p, false, false), (2, 2));
+    // Relay off (the default): nothing to fall back to.
+    assert_eq!(verdict(&mut relay_server(None), &p, false, true), (3, 3));
+}
+
+#[test]
+fn the_relay_forwards_only_between_the_agreed_pair() {
+    let mut s = relay_server(Some(RelayLimits::default()));
+    let p = pair(1);
+    let data = vec![0xC3u8; 1200];
+    assert!(s.handle(&data, p.aa, 100).is_empty(), "no pair yet");
+    verdict(&mut s, &p, false, false);
+    assert_eq!(s.handle(&data, p.aa, 101), vec![(p.ba, data.clone())]);
+    assert_eq!(s.handle(&data, p.ba, 101), vec![(p.aa, data.clone())]);
+    assert!(s.handle(&data, addr(9, 9), 101).is_empty(), "stranger");
+    // A request-sized opaque datagram is relayed too, not swallowed.
+    let same_size = vec![0x40u8; REQUEST_LEN];
+    assert_eq!(s.handle(&same_size, p.aa, 101).len(), 1);
+    // Silence ends the pair.
+    assert!(s.handle(&data, p.aa, 101 + RELAY_IDLE_SECS + 1).is_empty());
+}
+
+#[test]
+fn the_relay_is_bounded_in_rate_and_pairs() {
+    let limits = RelayLimits {
+        max_pairs: 1,
+        bytes_per_sec: 3_000,
+    };
+    let mut s = relay_server(Some(limits));
+    let p = pair(1);
+    assert_eq!(verdict(&mut s, &p, false, false), (2, 2));
+    let data = vec![1u8; 1_200];
+    assert_eq!(s.handle(&data, p.aa, 101).len(), 1);
+    assert_eq!(s.handle(&data, p.aa, 101).len(), 1);
+    assert!(s.handle(&data, p.aa, 101).is_empty(), "over budget");
+    assert_eq!(s.handle(&data, p.ba, 101).len(), 1, "own budget");
+    assert_eq!(s.handle(&data, p.aa, 102).len(), 1, "next second");
+    assert_eq!(verdict(&mut s, &pair(5), false, false), (3, 3), "full");
+    assert_eq!(s.relayed_pairs(), 1);
+}
+
+#[test]
+fn a_report_cannot_be_forged_or_changed() {
+    let mut s = relay_server(Some(RelayLimits::default()));
+    let p = pair(1);
+    let ca = cookie_for(&mut s, p.aa, 100);
+    let cb = cookie_for(&mut s, p.ba, 100);
+    s.handle(&register(&p.a, &p.b, ca, 1), p.aa, 100);
+    s.handle(&register(&p.b, &p.a, cb, 2), p.ba, 100);
+    // Mallory, from her own address, cannot report for Alice.
+    let ma = addr(9, 9);
+    let cm = cookie_for(&mut s, ma, 100);
+    assert!(s
+        .handle(&report(&p.a, &p.b, cm, 1, false), ma, 100)
+        .is_empty());
+    // Flipping the flag breaks the signature.
+    let mut tampered = report(&p.a, &p.b, ca, 1, true);
+    let flag = 14 + COOKIE_LEN + 64;
+    tampered[flag] ^= 1;
+    assert!(s.handle(&tampered, p.aa, 100).is_empty());
+    // The first genuine answer sticks.
+    s.handle(&report(&p.a, &p.b, ca, 1, true), p.aa, 100);
+    s.handle(&report(&p.a, &p.b, ca, 1, false), p.aa, 100);
+    let out = s.handle(&report(&p.b, &p.a, cb, 2, true), p.ba, 100);
+    assert!(matches!(
+        decode(&out, p.aa),
+        Message::Route { route: 1, .. }
+    ));
+    assert_eq!(s.relayed_pairs(), 0);
+}
+
+fn meet(
+    server: SocketAddr,
+    me: u8,
+    other: u8,
+    force_relay: bool,
+) -> Result<(Discovery, UdpSocket), NatError> {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let options = Options {
+        timeout: Duration::from_secs(10),
+        probe_for: Duration::from_secs(2),
+        force_relay,
+    };
+    discover_with(
+        &socket,
+        server,
+        &id(me),
+        id(other).node_id(),
+        &mut Seq(me),
+        options,
+    )
+    .map(|d| (d, socket))
+}
+
+#[test]
+fn relayed_datagrams_cross_a_real_server() {
+    let srv = run_server_with(Some(RelayLimits::default()));
+    let server = srv.addr;
+    // Only one side cannot go direct; both must still end up on the relay.
+    let other = thread::spawn(move || meet(server, 2, 1, false));
+    let (a, sa) = meet(server, 1, 2, true).unwrap();
+    let (b, sb) = other.join().unwrap().unwrap();
+    assert_eq!((a.route, b.route), (Route::Relay, Route::Relay));
+    assert_eq!((a.peer, b.peer), (server, server));
+    sb.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sa.send_to(b"opaque tunnel bytes", server).unwrap();
+    let mut buf = [0u8; 2_000];
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (n, from) = sb.recv_from(&mut buf).unwrap();
+        if &buf[..n] == b"opaque tunnel bytes" {
+            assert_eq!(from, server);
+            break;
+        }
+        assert!(std::time::Instant::now() < end);
+    }
+}
+
+#[test]
+fn without_a_relay_a_failed_direct_path_is_reported() {
+    let srv = run_server_with(None);
+    let server = srv.addr;
+    let other = thread::spawn(move || meet(server, 2, 1, false).map(|x| x.0));
+    let a = meet(server, 1, 2, true).map(|x| x.0);
+    assert!(matches!(a, Err(NatError::NoRoute)), "{a:?}");
+    assert!(matches!(other.join().unwrap(), Err(NatError::NoRoute)));
 }

@@ -5,11 +5,15 @@
 //! keys and fresh ephemeral keys) that sets up a forward-secret session. Until a
 //! session exists, outgoing text waits in a small bounded queue; sessions are
 //! renewed automatically while sending.
+//!
+//! **Offline delivery:** once two nodes have a session they swap prekey bundles.
+//! Later, if a peer does not answer within a few seconds, the text is sealed to
+//! its bundle and a bridge holds it until the peer checks in.
 
 use crate::{OsRng, SystemClock};
 use bytes::Bytes;
 use eyabt_core::{Clock, Identity};
-use eyabt_e2e::E2e;
+use eyabt_e2e::{E2e, E2eError, MailState};
 use eyabt_proto::{
     decode, encode, Destination, Flags, Frame, Header, NodeId, PacketId, PayloadType,
 };
@@ -17,11 +21,14 @@ use eyabt_transport::Transport;
 use eyabt_transport_tcp::TcpLink;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 const DEFAULT_HOP_LIMIT: u8 = 8;
 const MESSAGE_LIFETIME_SECS: u64 = 3600;
@@ -29,6 +36,11 @@ const HELLO_RETRY: Duration = Duration::from_millis(500);
 /// Bounds on what an unknown peer (or an attacker) can make us hold.
 const MAX_QUEUED_PER_PEER: usize = 32;
 const MAX_QUEUED_PEERS: usize = 64;
+/// No session after this long: seal to the peer's prekey instead, if we have it.
+const OFFLINE_AFTER: Duration = Duration::from_secs(3);
+const CHECK_IN_EVERY: Duration = Duration::from_secs(30);
+/// Marks a sealed message that carries a prekey bundle rather than text.
+const BUNDLE_MAGIC: &[u8] = b"\0EYPK1";
 
 /// A message received and verified by a [`NodeClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +55,7 @@ pub struct Received {
 
 #[derive(Default)]
 struct Pending {
-    queues: HashMap<NodeId, VecDeque<String>>,
+    queues: HashMap<NodeId, VecDeque<(String, Instant)>>,
     last_hello: HashMap<NodeId, Instant>,
 }
 
@@ -55,6 +67,11 @@ pub struct NodeClient {
     counter: AtomicU64,
     pending: Mutex<Pending>,
     rejected: AtomicU64,
+    mail: Mutex<MailState>,
+    /// Where `mail` is saved; `None` keeps it in memory only.
+    state_path: Option<PathBuf>,
+    last_check_in: Mutex<Instant>,
+    mailed: AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -63,14 +80,112 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl NodeClient {
     pub fn connect(identity: Arc<Identity>, addr: &SocketAddr) -> io::Result<Self> {
-        Ok(Self {
+        Self::open(identity, addr, None)
+    }
+
+    /// Like [`NodeClient::connect`], keeping prekeys and contacts in
+    /// `state_file` so offline mail works across restarts. The file holds
+    /// secrets; it is created with owner-only permissions.
+    pub fn connect_with_state(
+        identity: Arc<Identity>,
+        addr: &SocketAddr,
+        state_file: &Path,
+    ) -> io::Result<Self> {
+        Self::open(identity, addr, Some(state_file.to_path_buf()))
+    }
+
+    fn open(
+        identity: Arc<Identity>,
+        addr: &SocketAddr,
+        state_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let now = SystemClock.now_secs();
+        let mail = match &state_path {
+            Some(path) => load_state(path, now)?,
+            None => MailState::new(),
+        };
+        let node = Self {
             e2e: E2e::new(identity.clone(), Arc::new(SystemClock)),
             identity,
             link: TcpLink::connect(addr, Duration::from_secs(3))?,
             counter: AtomicU64::new(0),
             pending: Mutex::new(Pending::default()),
             rejected: AtomicU64::new(0),
-        })
+            mail: Mutex::new(mail),
+            state_path,
+            last_check_in: Mutex::new(Instant::now()),
+            mailed: AtomicU64::new(0),
+        };
+        node.check_in()?;
+        Ok(node)
+    }
+
+    /// Messages sealed as offline mail so far.
+    pub fn mailed(&self) -> u64 {
+        self.mailed.load(Ordering::SeqCst)
+    }
+
+    /// Whether we hold a current prekey for `peer`, so we can write while it is away.
+    pub fn can_mail(&self, peer: &NodeId) -> bool {
+        lock(&self.mail)
+            .mail_deadline(peer, SystemClock.now_secs())
+            .is_some()
+    }
+
+    /// Ask the bridge for mail that was waiting for us.
+    pub fn check_in(&self) -> io::Result<()> {
+        *lock(&self.last_check_in) = Instant::now();
+        let now = SystemClock.now_secs();
+        // Long-running nodes rotate prekeys and drop expired secrets here.
+        {
+            let mut mail = lock(&self.mail);
+            if mail.maintain(now, &mut OsRng) {
+                self.save(&mail)?;
+            }
+        }
+        let header = Header {
+            flags: Flags::NO_BRIDGE | Flags::STORE_AND_FORWARD,
+            destination: Destination::Broadcast,
+            expires_at: now + 60,
+            ..self.header(PayloadType::Message, self.id())
+        };
+        let payload = self
+            .e2e
+            .seal(&header, b"")
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        self.transmit(&Frame { header, payload })
+    }
+
+    /// Seal `text` to the peer's prekey right away, without waiting for a session.
+    pub fn send_offline(&self, to: NodeId, text: &str) -> io::Result<()> {
+        let now = SystemClock.now_secs();
+        let (header, payload) = {
+            let mail = lock(&self.mail);
+            let deadline = mail.mail_deadline(&to, now).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no prekey for this peer yet: talk to it once while it is online",
+                )
+            })?;
+            let header = Header {
+                flags: Flags::STORE_AND_FORWARD,
+                expires_at: deadline,
+                ..self.header(PayloadType::Message, to)
+            };
+            let payload = mail
+                .seal(&self.identity, &header, text.as_bytes(), &mut OsRng)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            (header, payload)
+        };
+        self.mailed.fetch_add(1, Ordering::SeqCst);
+        self.transmit(&Frame { header, payload })
+    }
+
+    fn save(&self, mail: &MailState) -> io::Result<()> {
+        match &self.state_path {
+            Some(path) => save_state(path, &mail.to_bytes()),
+            None => Ok(()),
+        }
     }
 
     pub fn id(&self) -> NodeId {
@@ -108,7 +223,7 @@ impl NodeClient {
             if q.len() >= MAX_QUEUED_PER_PEER {
                 q.pop_front(); // keep the newest
             }
-            q.push_back(text.to_string());
+            q.push_back((text.to_string(), Instant::now()));
         }
         self.maybe_hello(to)
     }
@@ -117,6 +232,10 @@ impl NodeClient {
     /// dropped and counted in [`NodeClient::rejected`].
     pub fn try_recv(&self) -> io::Result<Option<Received>> {
         self.retry_hellos()?;
+        self.mail_the_overdue()?;
+        if lock(&self.last_check_in).elapsed() >= CHECK_IN_EVERY {
+            self.check_in()?;
+        }
         loop {
             let bytes = match self.link.try_recv() {
                 Ok(Some(b)) => b,
@@ -126,22 +245,83 @@ impl NodeClient {
             let Ok(frame) = decode(bytes) else { continue };
             match frame.header.payload_type {
                 PayloadType::Control => self.on_hello(&frame)?,
-                PayloadType::Message => match self.e2e.open(&frame.header, &frame.payload) {
-                    Ok(opened) => {
-                        return Ok(Some(Received {
-                            source: opened.sender,
-                            hop_limit: frame.header.hop_limit,
-                            text: String::from_utf8_lossy(&opened.plaintext).into_owned(),
-                            encrypted: opened.encrypted,
-                        }))
+                PayloadType::Message => {
+                    if let Some(received) = self.on_message(&frame)? {
+                        return Ok(Some(received));
                     }
-                    Err(_) => {
-                        self.rejected.fetch_add(1, Ordering::SeqCst);
-                    }
-                },
+                }
                 _ => {}
             }
         }
+    }
+
+    fn on_message(&self, frame: &Frame) -> io::Result<Option<Received>> {
+        let is_mail = MailState::is_mail(&frame.payload);
+        let result = if is_mail {
+            let mut mail = lock(&self.mail);
+            let result = mail.open(
+                self.id(),
+                &frame.header,
+                &frame.payload,
+                SystemClock.now_secs(),
+            );
+            if result.is_ok() {
+                // Before delivering: a restart must not accept it again.
+                self.save(&mail)?;
+            }
+            result
+        } else {
+            self.e2e.open(&frame.header, &frame.payload)
+        };
+        let opened = match result {
+            Ok(opened) => opened,
+            // A bridge may hand us a copy of mail we already have.
+            Err(E2eError::Replay) if is_mail => return Ok(None),
+            Err(_) => {
+                self.rejected.fetch_add(1, Ordering::SeqCst);
+                return Ok(None);
+            }
+        };
+        if let Some(bundle) = opened.plaintext.strip_prefix(BUNDLE_MAGIC) {
+            let mut mail = lock(&self.mail);
+            if opened.encrypted
+                && mail
+                    .remember(opened.sender, bundle, SystemClock.now_secs())
+                    .is_ok()
+            {
+                self.save(&mail)?;
+            }
+            return Ok(None);
+        }
+        Ok(Some(Received {
+            source: opened.sender,
+            hop_limit: frame.header.hop_limit,
+            text: String::from_utf8_lossy(&opened.plaintext).into_owned(),
+            encrypted: opened.encrypted,
+        }))
+    }
+
+    /// Texts that waited too long for a session go out as mail.
+    fn mail_the_overdue(&self) -> io::Result<()> {
+        let overdue: Vec<NodeId> = lock(&self.pending)
+            .queues
+            .iter()
+            .filter(|(_, q)| {
+                q.front()
+                    .is_some_and(|(_, at)| at.elapsed() >= OFFLINE_AFTER)
+            })
+            .map(|(to, _)| *to)
+            .collect();
+        for to in overdue {
+            if !self.can_mail(&to) {
+                continue;
+            }
+            let queued = lock(&self.pending).queues.remove(&to);
+            for (text, _) in queued.into_iter().flatten() {
+                self.send_offline(to, &text)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn is_open(&self) -> bool {
@@ -169,9 +349,11 @@ impl NodeClient {
         // We may now have a session: send whatever was waiting for one.
         if self.e2e.has_session(&outcome.peer) {
             let queued = lock(&self.pending).queues.remove(&outcome.peer);
-            for text in queued.into_iter().flatten() {
+            for (text, _) in queued.into_iter().flatten() {
                 self.send_sealed(outcome.peer, &text)?;
             }
+            // So the peer can write to us while we are away.
+            self.send_bundle(outcome.peer)?;
         }
         Ok(())
     }
@@ -226,6 +408,20 @@ impl NodeClient {
         self.transmit(&Frame { header, payload })
     }
 
+    fn send_bundle(&self, to: NodeId) -> io::Result<()> {
+        let Some(bundle) = lock(&self.mail).bundle(&self.identity) else {
+            return Ok(());
+        };
+        let header = self.header(PayloadType::Message, to);
+        let mut body = BUNDLE_MAGIC.to_vec();
+        body.extend_from_slice(&bundle);
+        let payload = self
+            .e2e
+            .seal(&header, &body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        self.transmit(&Frame { header, payload })
+    }
+
     fn transmit(&self, frame: &Frame) -> io::Result<()> {
         let bytes = encode(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         self.link
@@ -263,4 +459,40 @@ impl NodeClient {
         id.copy_from_slice(&digest[..PacketId::LEN]);
         PacketId(id)
     }
+}
+
+fn load_state(path: &Path, now: u64) -> io::Result<MailState> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let bytes = Zeroizing::new(bytes);
+            // A damaged file is an error, never silently replaced.
+            MailState::from_bytes(&bytes, now).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} is not a valid mail state file: {e}", path.display()),
+                )
+            })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(MailState::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write to a private temporary file, then rename over the old one.
+fn save_state(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
 }

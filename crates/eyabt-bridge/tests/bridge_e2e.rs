@@ -6,7 +6,7 @@
 //! ```
 
 use bytes::Bytes;
-use eyabt_bridge::{Bridge, BridgeConfig, DropReason, Side};
+use eyabt_bridge::{Bridge, BridgeConfig, DropReason, Outcome, Side, CHECK_IN_MAX_AGE_SECS};
 use eyabt_core::ManualClock;
 use eyabt_proto::{
     decode_header, encode, Destination, Flags, Frame, Header, NodeId, PacketId, PayloadType,
@@ -533,4 +533,166 @@ fn the_verification_budget_bounds_the_work_a_flood_can_cause() {
     assert_eq!(stats.dropped(DropReason::VerifyBudget), 40);
     // The forwarding budget was never touched by the junk.
     assert_eq!(stats.dropped(DropReason::RateLimited), 0);
+}
+
+// ---- Store and forward ----
+
+/// A bridge that admits everything except payloads marked forged.
+fn mailbox_net(config: BridgeConfig) -> Net {
+    let mut n = net(config);
+    for bridge in [&mut n.bridge1, &mut n.bridge2] {
+        bridge.set_admission(Box::new(|_: &Header, payload: &[u8]| payload != b"forged"));
+    }
+    n
+}
+
+fn mail(src: u8, dst: u8, pid: u8) -> Spec {
+    Spec {
+        flags: Flags::STORE_AND_FORWARD,
+        ..Spec::new(src, dst, pid)
+    }
+}
+
+fn check_in(who: u8, pid: u8) -> Spec {
+    Spec {
+        flags: Flags::NO_BRIDGE | Flags::STORE_AND_FORWARD,
+        expires: START + 60,
+        ..Spec::broadcast(who, pid)
+    }
+}
+
+fn drain_link(link: &MemoryLink) -> usize {
+    let mut n = 0;
+    while link.try_recv().unwrap().is_some() {
+        n += 1;
+    }
+    n
+}
+
+fn no_unknown_forwarding() -> BridgeConfig {
+    BridgeConfig {
+        forward_unknown_destinations: false,
+        ..open()
+    }
+}
+
+#[test]
+fn mail_is_held_until_the_recipient_checks_in() {
+    let mut n = mailbox_net(no_unknown_forwarding());
+    let out = n.bridge1.handle_frame(mail(1, 5, 1).bytes(), Side::Local);
+    assert_eq!(out, Outcome::Stored);
+    assert_eq!(n.bridge1.mailbox_len(), 1);
+    let out = n.bridge1.handle_frame(check_in(5, 2).bytes(), Side::Local);
+    assert_eq!(out, Outcome::CheckedIn(1));
+    assert_eq!(drain_link(&n.a), 1);
+    assert_eq!(n.bridge1.mailbox_len(), 0);
+}
+
+#[test]
+fn a_check_in_only_collects_your_own_mail() {
+    let mut n = mailbox_net(no_unknown_forwarding());
+    n.bridge1.handle_frame(mail(1, 5, 1).bytes(), Side::Local);
+    let out = n.bridge1.handle_frame(check_in(6, 2).bytes(), Side::Local);
+    assert_eq!(out, Outcome::CheckedIn(0));
+    assert_eq!(n.bridge1.mailbox_len(), 1);
+}
+
+#[test]
+fn forged_stale_replayed_or_tunnelled_check_ins_get_nothing() {
+    let mut n = mailbox_net(no_unknown_forwarding());
+    n.bridge1.handle_frame(mail(1, 5, 1).bytes(), Side::Local);
+    let forged = Spec {
+        payload: b"forged",
+        ..check_in(5, 2)
+    };
+    assert_eq!(
+        n.bridge1.handle_frame(forged.bytes(), Side::Local),
+        Outcome::Dropped(DropReason::Unauthenticated)
+    );
+    assert_eq!(
+        n.bridge1.handle_frame(check_in(5, 3).bytes(), Side::Tunnel),
+        Outcome::Dropped(DropReason::LocalOnly)
+    );
+    let genuine = check_in(5, 4).bytes();
+    assert_eq!(
+        n.bridge1.handle_frame(genuine.clone(), Side::Local),
+        Outcome::CheckedIn(1)
+    );
+    n.bridge1.handle_frame(mail(1, 5, 9).bytes(), Side::Local);
+    assert_eq!(
+        n.bridge1.handle_frame(genuine, Side::Local),
+        Outcome::Dropped(DropReason::Duplicate)
+    );
+    n.clock.advance(CHECK_IN_MAX_AGE_SECS + 1);
+    assert_eq!(
+        n.bridge1.handle_frame(check_in(5, 5).bytes(), Side::Local),
+        Outcome::Dropped(DropReason::Expired)
+    );
+    assert_eq!(n.bridge1.mailbox_len(), 1);
+}
+
+#[test]
+fn nothing_is_stored_without_the_flag_or_without_authentication() {
+    let mut n = mailbox_net(no_unknown_forwarding());
+    n.bridge1
+        .handle_frame(Spec::new(1, 5, 1).bytes(), Side::Local);
+    assert_eq!(n.bridge1.mailbox_len(), 0);
+    let mut unfiltered = net(no_unknown_forwarding());
+    unfiltered
+        .bridge1
+        .handle_frame(mail(1, 5, 1).bytes(), Side::Local);
+    assert_eq!(unfiltered.bridge1.mailbox_len(), 0);
+}
+
+#[test]
+fn a_full_mailbox_keeps_what_it_has_and_refuses_more() {
+    let mut n = mailbox_net(BridgeConfig {
+        mailbox_per_destination: 2,
+        ..no_unknown_forwarding()
+    });
+    for pid in 1..=2 {
+        let out = n.bridge1.handle_frame(mail(1, 5, pid).bytes(), Side::Local);
+        assert_eq!(out, Outcome::Stored);
+    }
+    assert!(matches!(
+        n.bridge1.handle_frame(mail(1, 5, 3).bytes(), Side::Local),
+        Outcome::Dropped(_)
+    ));
+    assert_eq!(n.bridge1.mailbox_len(), 2);
+    // Another recipient still has room.
+    let out = n.bridge1.handle_frame(mail(1, 6, 4).bytes(), Side::Local);
+    assert_eq!(out, Outcome::Stored);
+}
+
+#[test]
+fn expired_mail_is_discarded() {
+    let mut n = mailbox_net(no_unknown_forwarding());
+    let short = Spec {
+        expires: START + 10,
+        ..mail(1, 5, 1)
+    };
+    n.bridge1.handle_frame(short.bytes(), Side::Local);
+    n.clock.advance(11);
+    let fresh_check_in = check_in(5, 2);
+    assert_eq!(
+        n.bridge1.handle_frame(fresh_check_in.bytes(), Side::Local),
+        Outcome::CheckedIn(0)
+    );
+    assert_eq!(n.bridge1.mailbox_len(), 0);
+}
+
+#[test]
+fn mail_waits_for_the_tunnel_to_come_back() {
+    let mut n = mailbox_net(open());
+    n.t1.set_connected(false);
+    let out = n.bridge1.handle_frame(mail(1, 5, 1).bytes(), Side::Local);
+    assert_eq!(out, Outcome::Stored);
+    let (t1, t2) = MemoryLink::pair();
+    n.bridge1.replace_tunnel(Box::new(t1));
+    n.bridge1.poll();
+    assert!(t2.try_recv().unwrap().is_some());
+    assert_eq!(n.bridge1.stats().delivered_late, 1);
+    // Sent once only.
+    n.bridge1.poll();
+    assert!(t2.try_recv().unwrap().is_none());
 }

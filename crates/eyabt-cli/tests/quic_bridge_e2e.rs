@@ -191,14 +191,14 @@ fn udp_junk_and_idle_squatters_do_not_block_the_quic_tunnel() {
     run.finish();
 }
 
-#[test]
-fn bridges_meet_at_a_rendezvous_server_and_punch_automatically() {
+/// Two bridges meet at a real rendezvous server and then carry messages.
+fn rendezvous_scenario(limits: eyabt_nat::Limits, force_relay: bool, want: eyabt_nat::Route) {
     let socket = std::net::UdpSocket::bind(loopback()).unwrap();
     let server = socket.local_addr().unwrap();
     let stop_server = Arc::new(AtomicBool::new(false));
     let flag = stop_server.clone();
     let server_thread = thread::spawn(move || {
-        eyabt_nat::Rendezvous::new(&mut eyabt_cli::OsRng, eyabt_nat::Limits::default())
+        eyabt_nat::Rendezvous::new(&mut eyabt_cli::OsRng, limits)
             .serve(&socket, &eyabt_cli::SystemClock, &flag)
             .unwrap();
     });
@@ -209,15 +209,24 @@ fn bridges_meet_at_a_rendezvous_server_and_punch_automatically() {
             server,
             &ident(me),
             ident(other).node_id(),
-            Duration::from_secs(10),
+            eyabt_nat::Options {
+                timeout: Duration::from_secs(10),
+                probe_for: Duration::from_secs(3),
+                force_relay,
+            },
         )
         .unwrap()
     };
     let second = thread::spawn(move || meet(2, 1));
     let (mode1, found1) = meet(1, 2);
     let (mode2, found2) = second.join().unwrap();
-    assert_eq!(found1.public, found2.peer);
-    assert_eq!(found2.public, found1.peer);
+    assert_eq!((found1.route, found2.route), (want, want));
+    if want == eyabt_nat::Route::Direct {
+        assert_eq!(found1.public, found2.peer);
+        assert_eq!(found2.public, found1.peer);
+    } else {
+        assert_eq!((found1.peer, found2.peer), (server, server));
+    }
 
     let (p1, p2) = pins();
     let run = Run::start(mode1, mode2, p1, p2);
@@ -226,4 +235,22 @@ fn bridges_meet_at_a_rendezvous_server_and_punch_automatically() {
     run.finish();
     stop_server.store(true, Ordering::SeqCst);
     server_thread.join().unwrap();
+}
+
+#[test]
+fn bridges_meet_at_a_rendezvous_server_and_punch_automatically() {
+    rendezvous_scenario(
+        eyabt_nat::Limits::default(),
+        false,
+        eyabt_nat::Route::Direct,
+    );
+}
+
+#[test]
+fn when_the_direct_path_is_unusable_the_tunnel_runs_through_the_relay() {
+    let limits = eyabt_nat::Limits {
+        relay: Some(eyabt_nat::RelayLimits::default()),
+        ..eyabt_nat::Limits::default()
+    };
+    rendezvous_scenario(limits, true, eyabt_nat::Route::Relay);
 }

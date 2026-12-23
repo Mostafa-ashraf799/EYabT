@@ -19,18 +19,22 @@
 //!
 //! Broadcast payloads are signed but not encrypted (there is no single recipient).
 //!
+//! Sessions are hybrid post-quantum (X25519 + ML-KEM-768). Mail for offline
+//! peers uses prekeys instead: see [`MailState`].
+//!
 //! Limits: the ratchet is one-directional per session (a stolen *current* chain
-//! key exposes messages until the next renewal), and there is no post-quantum
-//! component yet.
+//! key exposes messages until the next renewal), and signatures are Ed25519.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod directory;
+mod mail;
 mod seal;
 mod session;
 
 pub use directory::{KeyAnnouncement, PeerKeys};
+pub use mail::{MailState, BUNDLE_LEN, MAX_MAIL_LIFETIME_SECS, PREKEY_LIFETIME_SECS};
 pub use seal::{
     admit, verify_envelope, E2e, E2eError, HelloOutcome, Opened, HELLO_REPLY, HELLO_REQUEST,
     MAX_CLOCK_SKEW_SECS, OVERHEAD,

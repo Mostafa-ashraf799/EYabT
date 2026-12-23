@@ -23,6 +23,7 @@ eyabt-transport.workspace = true
 eyabt-transport-tcp.workspace = true
 eyabt-transport-quic.workspace = true
 eyabt-nat.workspace = true
+zeroize.workspace = true
 eyabt-bridge.workspace = true
 eyabt-secure.workspace = true
 eyabt-e2e.workspace = true

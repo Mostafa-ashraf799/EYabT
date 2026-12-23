@@ -11,6 +11,8 @@ bytes.workspace = true
 thiserror.workspace = true
 snow = "0.9"
 zeroize.workspace = true
+getrandom.workspace = true
+ml-kem = { workspace = true, features = ["zeroize", "getrandom"] }
 eyabt-proto.workspace = true
 eyabt-core.workspace = true
 eyabt-transport.workspace = true

@@ -54,4 +54,8 @@ pub enum DropReason {
 pub enum Outcome {
     Forwarded(Side),
     Dropped(DropReason),
+    /// Nobody can take it right now: held in the mailbox.
+    Stored,
+    /// A node asked for its mail; this many frames were delivered.
+    CheckedIn(usize),
 }

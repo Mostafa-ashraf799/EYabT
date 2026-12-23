@@ -14,6 +14,12 @@
 //! * Addresses are released only on mutual interest.
 //! * A stateless cookie proves the source address before any signature check.
 //! * Requests are padded so the server cannot amplify traffic.
+//!
+//! # Relay fallback
+//! After learning each other's address, the bridges probe the direct path and
+//! report to the server, which gives both the same verdict: direct, or (if the
+//! operator enabled it) relay through the server. Relayed bytes are the bridges'
+//! own encrypted tunnel; the server cannot read them.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -22,8 +28,8 @@ mod client;
 mod server;
 mod wire;
 
-pub use client::{discover, Discovery, NatError};
-pub use server::{Limits, Rendezvous, REGISTRATION_TTL_SECS};
+pub use client::{discover, discover_with, Discovery, NatError, Options, Route};
+pub use server::{Limits, RelayLimits, Rendezvous, REGISTRATION_TTL_SECS, RELAY_IDLE_SECS};
 pub use wire::REQUEST_LEN;
 
 #[cfg(test)]

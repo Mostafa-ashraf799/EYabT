@@ -29,3 +29,14 @@
 
 ## Rendezvous protocol v1 (2026-12-22, v0.8.0)
 - New, separate UDP protocol (magic `EYNR`), described in SPEC.md and ADR-0007. Frame, link and e2e formats are unchanged.
+
+## Rendezvous protocol: path probing and relay (2026-12-22, v0.9.0)
+- **Breaking for v0.8 rendezvous only**: PEER gained a 16-byte token; new types 6-9. See ADR-0008.
+
+## Secure link v2 (2026-12-22, v0.10.0)
+- **Breaking.** Noise XXpsk3 with an ML-KEM-768 secret as PSK (hybrid post-quantum). See ADR-0009.
+
+## Offline mail (2026-12-23, v0.11.0)
+- New envelope mode 3 (sealed to a signed X25519 + ML-KEM-768 prekey), mail check-in frame, bridge store-and-forward. Frame v1 and the link are unchanged. See SPEC.md and ADR-0010.
+- **Stricter:** signed broadcasts with a lifetime over one hour are now rejected (they could outlive the replay memory).
+- v0.10 nodes reject mode 3 and ignore prekey bundles as odd text; upgrade both ends.

@@ -13,7 +13,7 @@ use eyabt_cli::{
     ensure_loopback_or_allowed, load_or_create, parse_node_id_hex, BridgeRunner, NodeClient, OsRng,
     SystemClock, TunnelMode,
 };
-use eyabt_nat::{Limits, Rendezvous};
+use eyabt_nat::{Limits, Options, RelayLimits, Rendezvous, Route};
 use eyabt_secure::SecureConfig;
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -33,12 +33,17 @@ USAGE:
                    (--tunnel-listen ADDR | --tunnel-connect ADDR)
                    (--tunnel-peer ID | --tunnel-any-peer) [options]
   eyabt-cli node --identity-file FILE --connect ADDR [options]
-  eyabt-cli rendezvous --listen ADDR [--run-secs N]
+  eyabt-cli rendezvous --listen ADDR [--relay] [--relay-kbps N] [--relay-pairs N]
+                       [--run-secs N]
 
 RENDEZVOUS:
   A small public UDP server that tells two bridges each other's public address,
   only when both ask for each other. It is not trusted: the tunnel still
   authenticates the pinned peer. It does see who asks for whom.
+  --relay           when two bridges cannot connect directly, carry their (still
+                    encrypted) traffic. Off by default: it costs your bandwidth.
+  --relay-kbps N    cap per direction of each pair, kilobytes per second [1000]
+  --relay-pairs N   how many pairs may be relayed at once [100]
 
 ID:
   Prints this node's ID (creating the identity file on first use). Share the
@@ -60,6 +65,7 @@ BRIDGE OPTIONS:
                          at this rendezvous server; replaces listen/connect/punch
   --tunnel-local ADDR    UDP address to use with --tunnel-rendezvous [0.0.0.0:0]
   --rendezvous-wait N    how long to wait for the other bridge, seconds [60]
+  --force-relay          skip the direct path and use the server's relay
   --tunnel-listen ADDR   wait for the remote bridge on ADDR
   --tunnel-connect ADDR  connect to the remote bridge at ADDR
   --allow-broadcast      also carry broadcast frames over the tunnel
@@ -70,6 +76,9 @@ BRIDGE OPTIONS:
 NODE OPTIONS:
   --identity-file FILE   this node's long-term key (created if missing, mode 0600)
   --connect ADDR         the bridge (or node) to connect to
+  (offline peers: after you talked once, --send to an absent node leaves encrypted
+   mail at the bridge; keep --wait at 4 or more. State is in <identity-file>.mail,
+   which holds secrets.)
   --send ID:TEXT         send TEXT to the node with 64-hex ID (repeatable); the
                          message is signed and end-to-end encrypted
   --wait N               keep listening for N seconds after sending [5]
@@ -167,6 +176,7 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
             "allow-broadcast",
             "insecure-plaintext",
             "tunnel-any-peer",
+            "force-relay",
         ],
         &[
             "local-listen",
@@ -229,8 +239,11 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
     if punch.is_some() && !quic {
         return Err("--tunnel-punch needs --tunnel-transport quic".into());
     }
-    if rendezvous.is_none() && (flags.has("tunnel-local") || flags.has("rendezvous-wait")) {
-        return Err("--tunnel-local and --rendezvous-wait need --tunnel-rendezvous".into());
+    let needs_rendezvous = ["tunnel-local", "rendezvous-wait", "force-relay"];
+    if rendezvous.is_none() && needs_rendezvous.iter().any(|f| flags.has(f)) {
+        return Err(
+            "--tunnel-local, --rendezvous-wait and --force-relay need --tunnel-rendezvous".into(),
+        );
     }
     let listen_or_connect = (flags.one("tunnel-listen")?, flags.one("tunnel-connect")?);
     let tunnel = match listen_or_connect {
@@ -260,13 +273,21 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
                 server,
                 &identity,
                 peer,
-                Duration::from_secs(wait),
+                Options {
+                    timeout: Duration::from_secs(wait),
+                    force_relay: flags.has("force-relay"),
+                    ..Options::default()
+                },
             )
             .map_err(|e| e.to_string())?;
-            println!(
-                "rendezvous done: we are {} and the other bridge is {}",
-                found.public, found.peer
-            );
+            println!("rendezvous done: our public address is {}", found.public);
+            match found.route {
+                Route::Direct => println!("direct path to the other bridge: {}", found.peer),
+                Route::Relay => println!(
+                    "direct path failed: relaying through {} (it cannot read the traffic)",
+                    found.peer
+                ),
+            }
             mode
         }
         (Some(listen), None) => {
@@ -370,7 +391,26 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
 }
 
 fn run_rendezvous(args: &[String]) -> Result<(), String> {
-    let flags = Flags::parse(args, &[], &["listen", "run-secs"])?;
+    let flags = Flags::parse(
+        args,
+        &["relay"],
+        &["listen", "run-secs", "relay-kbps", "relay-pairs"],
+    )?;
+    let number = |name: &str, default: u64| -> Result<u64, String> {
+        match flags.one(name)? {
+            None => Ok(default),
+            Some(_) if !flags.has("relay") => Err(format!("--{name} needs --relay")),
+            Some(text) => text
+                .parse()
+                .map_err(|_| format!("--{name}: '{text}' is not a whole number")),
+        }
+    };
+    let kbps = number("relay-kbps", 1_000)?;
+    let pairs = number("relay-pairs", 100)?;
+    let relay = flags.has("relay").then(|| RelayLimits {
+        max_pairs: usize::try_from(pairs).unwrap_or(usize::MAX),
+        bytes_per_sec: kbps.saturating_mul(1_000),
+    });
     let addr = parse_addr(
         flags.one("listen")?.ok_or("--listen is required")?,
         "--listen",
@@ -388,8 +428,13 @@ fn run_rendezvous(args: &[String]) -> Result<(), String> {
             stop.store(true, Ordering::SeqCst);
         });
     }
-    println!("rendezvous server on udp {addr}");
-    Rendezvous::new(&mut OsRng, Limits::default())
+    let note = if relay.is_some() { "on" } else { "off" };
+    println!("rendezvous server on udp {addr} (relay {note})");
+    let limits = Limits {
+        relay,
+        ..Limits::default()
+    };
+    Rendezvous::new(&mut OsRng, limits)
         .serve(&socket, &SystemClock, &stop)
         .map_err(|e| e.to_string())
 }
@@ -424,7 +469,9 @@ fn run_node(args: &[String]) -> Result<(), String> {
         sends.push((parse_node_id_hex(to)?, text.to_string()));
     }
 
-    let node = NodeClient::connect(identity.clone(), &addr)
+    // Prekeys and contacts live next to the identity.
+    let state_file = format!("{identity_path}.mail");
+    let node = NodeClient::connect_with_state(identity.clone(), &addr, Path::new(&state_file))
         .map_err(|e| format!("cannot connect to {addr}: {e}"))?;
     println!("node {} connected to {addr}", identity.node_id());
 
@@ -449,6 +496,12 @@ fn run_node(args: &[String]) -> Result<(), String> {
             Ok(None) => thread::sleep(Duration::from_millis(10)),
             Err(e) => return Err(format!("connection lost: {e}")),
         }
+    }
+    if node.mailed() > 0 {
+        println!(
+            "{} message(s) left as offline mail at the bridge",
+            node.mailed()
+        );
     }
     if node.rejected() > 0 {
         println!(

@@ -4,10 +4,12 @@ use eyabt_core::{Identity, ManualClock};
 use eyabt_proto::NodeId;
 use eyabt_secure::{Role, SecureConfig, SecureError, SecureLink, MAX_FRAME_LEN};
 use eyabt_transport::{LinkCaps, MemoryLink, Transport, TransportError};
+use ml_kem::kem::{Decapsulate, KeyExport};
+use ml_kem::{DecapsulationKey, MlKem768, Seed};
 use snow::TransportState;
 use std::sync::{Arc, Mutex};
 
-const PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+const PARAMS: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
 
 /// A link wrapper that records everything sent (the "wire") and can corrupt one send.
 struct Tap {
@@ -389,11 +391,16 @@ fn raw_handshake(link: &MemoryLink, victim: &SecureLink) -> (TransportState, Vec
         .unwrap();
     let mut buf = vec![0u8; 65_535];
 
-    let n = hs.write_message(&[], &mut buf).unwrap();
+    let dk = DecapsulationKey::<MlKem768>::from_seed(Seed::from([9u8; 64]));
+    let ek = dk.encapsulation_key().to_bytes();
+    let n = hs.write_message(&ek, &mut buf).unwrap();
     link.send(Bytes::copy_from_slice(&buf[..n])).unwrap();
     let _ = victim.try_recv(); // victim reads msg1, answers with msg2
     let msg2 = link.try_recv().unwrap().expect("victim sent msg2");
-    hs.read_message(&msg2, &mut buf).unwrap();
+    let len = hs.read_message(&msg2, &mut buf).unwrap();
+    let ct: [u8; 1088] = buf[..len].try_into().unwrap();
+    let ss: [u8; 32] = dk.decapsulate(&ct.into()).into();
+    hs.set_psk(3, &ss).unwrap();
     let n = hs.write_message(&[], &mut buf).unwrap();
     link.send(Bytes::copy_from_slice(&buf[..n])).unwrap();
     let hash = hs.get_handshake_hash().to_vec();
@@ -565,4 +572,69 @@ fn a_slow_reader_gets_every_frame_in_order_without_loss() {
         assert_eq!(f.len(), 1 << 20);
         assert!(f.iter().all(|b| *b == i as u8));
     }
+}
+
+// ---- post-quantum part of the handshake -------------------------------------
+
+fn responder() -> (MemoryLink, SecureLink) {
+    victim()
+}
+
+#[test]
+fn a_classical_only_hello_is_rejected() {
+    // A peer speaking Noise without the ML-KEM key in message 1 gets nowhere.
+    let (raw, link) = responder();
+    let builder = snow::Builder::new(PARAMS.parse().unwrap());
+    let keypair = builder.generate_keypair().unwrap();
+    let mut hs = builder
+        .local_private_key(&keypair.private)
+        .build_initiator()
+        .unwrap();
+    let mut buf = vec![0u8; 65_535];
+    let n = hs.write_message(&[], &mut buf).unwrap();
+    raw.send(Bytes::copy_from_slice(&buf[..n])).unwrap();
+    assert!(link.try_recv().is_err());
+    assert!(matches!(link.failure(), Some(SecureError::Protocol(_))));
+}
+
+#[test]
+fn a_wrong_ml_kem_secret_breaks_the_handshake() {
+    // Everything about X25519 is right, but the peer does not know the KEM
+    // secret (what a quantum attacker who only broke X25519 would face).
+    let (raw, link) = responder();
+    let builder = snow::Builder::new(PARAMS.parse().unwrap());
+    let keypair = builder.generate_keypair().unwrap();
+    let mut hs = builder
+        .local_private_key(&keypair.private)
+        .build_initiator()
+        .unwrap();
+    let mut buf = vec![0u8; 65_535];
+    let dk = DecapsulationKey::<MlKem768>::from_seed(Seed::from([9u8; 64]));
+    let ek = dk.encapsulation_key().to_bytes();
+    let n = hs.write_message(&ek, &mut buf).unwrap();
+    raw.send(Bytes::copy_from_slice(&buf[..n])).unwrap();
+    let _ = link.try_recv();
+    let msg2 = raw.try_recv().unwrap().expect("msg2");
+    hs.read_message(&msg2, &mut buf).unwrap();
+    hs.set_psk(3, &[0x42; 32]).unwrap();
+    let n = hs.write_message(&[], &mut buf).unwrap();
+    raw.send(Bytes::copy_from_slice(&buf[..n])).unwrap();
+    assert!(link.try_recv().is_err());
+    assert_eq!(link.failure(), Some(SecureError::Handshake));
+}
+
+#[test]
+fn an_invalid_ml_kem_key_is_rejected() {
+    let (raw, link) = responder();
+    let builder = snow::Builder::new(PARAMS.parse().unwrap());
+    let keypair = builder.generate_keypair().unwrap();
+    let mut hs = builder
+        .local_private_key(&keypair.private)
+        .build_initiator()
+        .unwrap();
+    let mut buf = vec![0u8; 65_535];
+    let n = hs.write_message(&[0xFF; 1184], &mut buf).unwrap();
+    raw.send(Bytes::copy_from_slice(&buf[..n])).unwrap();
+    assert!(link.try_recv().is_err());
+    assert_eq!(link.failure(), Some(SecureError::Handshake));
 }

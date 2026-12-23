@@ -4,7 +4,7 @@ use crate::SystemClock;
 use bytes::Bytes;
 use eyabt_bridge::{Bridge, BridgeConfig};
 use eyabt_core::Identity;
-use eyabt_nat::{discover, Discovery, NatError};
+use eyabt_nat::{discover_with, Discovery, NatError, Options, Route};
 use eyabt_proto::NodeId;
 use eyabt_secure::{PeerHandle, Role, SecureConfig, SecureLink};
 use eyabt_transport::{ClosedLink, LinkCaps, Transport, TransportError};
@@ -94,22 +94,27 @@ impl TunnelMode {
     }
 
     /// QUIC with automatic NAT traversal: learn the other bridge's public
-    /// address from a rendezvous server, then punch. Blocks until the other
-    /// bridge shows up (at most `wait`). The bridge with the smaller node id
-    /// dials; the other one punches and accepts.
+    /// address from a rendezvous server, then punch. If the direct path does
+    /// not work and the server offers a relay, both go through it. Blocks until
+    /// the other bridge shows up. The bridge with the smaller node id dials;
+    /// the other one punches and accepts.
     pub fn quic_rendezvous(
         local: SocketAddr,
         server: SocketAddr,
         identity: &Identity,
         peer: NodeId,
-        wait: Duration,
+        options: Options,
     ) -> Result<(Self, Discovery), NatError> {
         let socket = UdpSocket::bind(local)?;
-        let found = discover(&socket, server, identity, peer, &mut OsRng, wait)?;
+        let found = discover_with(&socket, server, identity, peer, &mut OsRng, options)?;
         let dial = identity.node_id().0 < peer.0;
         let endpoint = QuicEndpoint::from_socket(socket, !dial)?;
-        let punch =
-            (!dial).then(|| endpoint.start_punching(found.peer, Duration::from_millis(500)));
+        // Through the relay these packets only keep the pair alive: go slowly.
+        let every = match found.route {
+            Route::Direct => Duration::from_millis(500),
+            Route::Relay => Duration::from_secs(5),
+        };
+        let punch = (!dial).then(|| endpoint.start_punching(found.peer, every));
         let mode = Self::Quic {
             endpoint,
             remote: Some(found.peer),

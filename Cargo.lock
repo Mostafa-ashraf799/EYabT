@@ -254,6 +254,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
+ "getrandom 0.4.4",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -406,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-bridge"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "eyabt-core",
@@ -416,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-cli"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "eyabt-bridge",
@@ -430,11 +431,12 @@ dependencies = [
  "eyabt-transport-tcp",
  "getrandom 0.2.17",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
 name = "eyabt-core"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "ed25519-dalek",
  "eyabt-proto",
@@ -445,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-e2e"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -462,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-nat"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "eyabt-core",
  "eyabt-proto",
@@ -473,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-proto"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "thiserror",
@@ -481,13 +483,15 @@ dependencies = [
 
 [[package]]
 name = "eyabt-secure"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "eyabt-bridge",
  "eyabt-core",
  "eyabt-proto",
  "eyabt-transport",
+ "getrandom 0.2.17",
+ "ml-kem",
  "snow",
  "thiserror",
  "zeroize",
@@ -495,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "thiserror",
@@ -503,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport-quic"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "eyabt-transport",
@@ -515,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport-tcp"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "eyabt-transport",

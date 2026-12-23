@@ -36,11 +36,13 @@
 
 الملفات في `protocol/vectors/` مولدة بـ `gen_vectors.py` (تنفيذ مستقل بـ Python)، وبيتأكد منها اختبار Rust. أي تنفيذ بلغة تانية لازم يطابقها بايت ببايت.
 
-## Secure link v1 (تشفير الوصلة)
+## Secure link v2 (تشفير الوصلة)
+
+**Hybrid (v2):** رسالة 1 payload = ML-KEM-768 encapsulation key (1184 بايت)، رسالة 2 payload = ciphertext (1088 بايت)، رسالة 3 فاضية. السر المشترك بيتحط PSK رقم 3 (`psk3`). أي payload تاني = فشل. أقل MTU للوصلة 1300.
 
 طبقة **تحت** الـ Frame (الـ Frame نفسه ما اتغيرش). بتتحط فوق أي `Transport` **مرتب وموثوق** (زي TCP)، وبتخليه مشفّر ومتوثّق من الطرفين.
 
-**Handshake:** `Noise_XX_25519_ChaChaPoly_BLAKE2s` (مكتبة `snow`). كل وصلة ليها مفتاح Noise ثابت جديد (مش مرتبط بهوية العقدة). الـ initiator هو اللي بيتصل، والـ responder هو اللي بيستقبل.
+**Handshake:** `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` (مكتبة `snow`). كل وصلة ليها مفتاح Noise ثابت جديد (مش مرتبط بهوية العقدة). الـ initiator هو اللي بيتصل، والـ responder هو اللي بيستقبل.
 
 **إثبات الهوية:** بعد الـ handshake كل طرف يبعت سجل مشفّر:
 
@@ -73,13 +75,13 @@
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | version (=1) |
-| 1 | 1 | mode: 0 موقّع فقط (broadcast)، 2 جلسة (unicast) |
+| 1 | 1 | mode: 0 موقّع فقط (broadcast)، 2 جلسة (unicast)، 3 بريد offline (unicast) |
 | 2 | 32 | Ed25519 public key للمرسل |
 | 34 | 32 | aux |
 | 66 | 64 | signature |
 | 130 | n | body (نص مفتوح في mode 0، أو ciphertext + tag 16 بايت في mode 2) |
 
-`aux`: أصفار في mode 0. في mode 2: `session_id(16) || counter(8, big-endian) || أصفار(8)`، والأصفار إجبارية (غيرها = رفض).
+`aux`: أصفار في mode 0. في mode 3: `prekey_id(8) || أصفار(24)`. في mode 2: `session_id(16) || counter(8, big-endian) || أصفار(8)`، والأصفار إجبارية (غيرها = رفض).
 
 **التوقيع** على `"eyabt-e2e-sig-v1" || canonical_header || mode || aux || body`. الـ `canonical_header` هو الـ header المشفّر بالـ codec بعد تصفير `hop_limit` وبـ `payload_len = 0`. ولازم `SHA-256("eyabt-node-id-v1" || sender_key) == header.source`.
 
@@ -121,7 +123,30 @@
 
 ### حدود معروفة
 
-الـ ratchet أحادي الاتجاه داخل الجلسة: مفتاح سلسلة حالي مسروق بيكشف الرسايل لحد الجلسة الجاية (تجديد كل 10 دقايق)، ومفيش DH ratchet كامل. مفيش مكوّن post-quantum. الـ header (المصدر والوجهة والتوقيت والحجم) ظاهر للجسور.
+الـ ratchet أحادي الاتجاه داخل الجلسة: مفتاح سلسلة حالي مسروق بيكشف الرسايل لحد الجلسة الجاية (تجديد كل 10 دقايق)، ومفيش DH ratchet كامل. التواقيع (Ed25519) مش post-quantum. الـ header (المصدر والوجهة والتوقيت والحجم) ظاهر للجسور.
+
+## البريد الـ offline (mode 3) و store-and-forward (v0.11)
+
+### Prekey bundle (1328 بايت)
+`id(8) || x25519(32) || ml-kem-768 ek(1184) || valid_until(8) || ed25519_pub(32) || signature(64)`
+
+- `id = SHA-256(x25519 || ek)[0..8]`. التوقيع على `"eyabt-prekey-v1" || كل ما قبله`.
+- الصلاحية 7 أيام، ومفتاح جديد كل يوم، والسري المنتهي بيتمسح.
+- بيتبعت بعد تأسيس الجلسة، جوه رسالة mode 2 نصها `"\0EYPK1" || bundle`، ولازم صاحبه هو مرسل الرسالة.
+
+### Mail body
+`eph(32) || ml-kem ct(1088) || ciphertext + tag(16)`
+
+`key = HKDF-SHA256(salt = id_sender || id_recipient, ikm = X25519(eph, prekey) || ss, info = "eyabt-e2e-mail-v1" || eph || prekey_id || SHA-256(ct))`، و ChaCha20-Poly1305 بـ nonce صفري (مفتاح لمرة واحدة) و AAD زي mode 2. التوقيع زي باقي الـ modes.
+
+- `flags` فيها `STORE_AND_FORWARD`، وأقصى عمر 7 أيام.
+- المستقبل بيسجّل `packet_id` على القرص **قبل** ما يسلّم الرسالة. ذاكرة التكرار المليانة = رفض.
+
+### تخزين الجسر
+بيخزّن بس frames unicast متحقق منها وعليها `STORE_AND_FORWARD`، في ذاكرة محدودة (1000 frame / 8 MiB / 64 للمستلم / 128 للمرسل). المليان بيرفض الجديد ومبيمسحش القديم.
+
+### Check-in
+`Message` من العقدة لجسرها: `destination = broadcast`، `flags = NO_BRIDGE | STORE_AND_FORWARD`، mode 0 وبدون نص. لازم يكون من رابط محلي، موقّع، وعمره أقل من 60 ثانية، ومش متكرر. الجسر يسلّم البريد المستني للمصدر ويمسحه.
 
 ## Rendezvous protocol v1 (UDP، منفصل عن Frame)
 
@@ -133,9 +158,16 @@
 | 2 COOKIE | سيرفر → عميل | cookie(24) = window(8) \|\| HMAC-SHA256[..16] | 38 |
 | 3 REGISTER | عميل → سيرفر | cookie(24) \|\| public_key(32) \|\| want(32) \|\| signature(64) \|\| أصفار | 256 |
 | 4 WAIT | سيرفر → عميل | addr(19) | 33 |
-| 5 PEER | سيرفر → الطرفين | your_addr(19) \|\| peer_addr(19) \|\| peer_id(32) | 84 |
+| 5 PEER | سيرفر → الطرفين | your_addr(19) \|\| peer_addr(19) \|\| peer_id(32) \|\| token(16) | 100 |
+| 6 PROBE | جسر → جسر | token(16) | 30 |
+| 7 PROBE_ACK | جسر → جسر | token(16) | 30 |
+| 8 REPORT | عميل → سيرفر | cookie(24) \|\| public_key(32) \|\| want(32) \|\| direct_ok(1) \|\| signature(64) \|\| أصفار | 256 |
+| 9 ROUTE | سيرفر → الطرفين | route(1): 1 مباشر، 2 relay، 3 مفيش طريق | 15 |
 
 - `addr` = `family(4|6) || ip(16, IPv4 متكمّل بأصفار) || port(2)`.
 - التوقيع على `"eyabt-rendezvous-register-v1" || nonce || cookie || public_key || want`.
 - `window = unix_time / 60`، والسيرفر بيقبل النافذة الحالية واللي قبلها.
 - PEER بيتبعت بس لما الطرفين يطلبوا بعض.
+- توقيع REPORT على `"eyabt-rendezvous-report-v1" || nonce || cookie || public_key || want || direct_ok`.
+- `token = HMAC-SHA256(server_secret, "eyabt-rendezvous-match-v1" || (id || nonce) للطرفين مرتبين)[..16]`.
+- في وضع relay: أي datagram مش رسالة rendezvous وجاي من عنوان طرف في زوج متفق عليه بيتنقل للطرف التاني زي ما هو.

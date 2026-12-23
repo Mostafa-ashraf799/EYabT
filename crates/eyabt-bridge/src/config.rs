@@ -22,6 +22,12 @@ pub struct BridgeConfig {
     pub dedup_ttl_secs: u64,
     pub route_capacity: usize,
     pub route_ttl_secs: u64,
+    /// Store-and-forward: how many frames / bytes to hold for unreachable
+    /// nodes (0 frames disables), and the share one node may take.
+    pub mailbox_frames: usize,
+    pub mailbox_bytes: usize,
+    pub mailbox_per_destination: usize,
+    pub mailbox_per_source: usize,
 }
 
 impl Default for BridgeConfig {
@@ -38,6 +44,10 @@ impl Default for BridgeConfig {
             dedup_ttl_secs: 600,
             route_capacity: 4_096,
             route_ttl_secs: 600,
+            mailbox_frames: 1_000,
+            mailbox_bytes: 8 * 1024 * 1024,
+            mailbox_per_destination: 64,
+            mailbox_per_source: 128,
         }
     }
 }

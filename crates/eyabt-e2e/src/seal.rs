@@ -19,31 +19,34 @@ use zeroize::Zeroizing;
 /// First byte of a `Control` frame carrying a key announcement and session offer.
 pub const HELLO_REQUEST: u8 = 1;
 pub const HELLO_REPLY: u8 = 2;
-const VERSION: u8 = 1;
-const MODE_SIGNED: u8 = 0;
+pub(crate) const VERSION: u8 = 1;
+pub(crate) const MODE_SIGNED: u8 = 0;
 const MODE_SESSION: u8 = 2;
+/// Offline mail, sealed to a prekey (`mail.rs`).
+pub(crate) const MODE_MAIL: u8 = 3;
+const MAIL_MIN_BODY: usize = 32 + KEM_CT_LEN + TAG_LEN;
 const SIG_DOMAIN: &[u8] = b"eyabt-e2e-sig-v1";
 const HELLO_DOMAIN: &[u8] = b"eyabt-e2e-hello-v1";
 const ROOT_DOMAIN: &[u8] = b"eyabt-e2e-root-v1";
 const X25519_CONTEXT: &[u8] = b"e2e-x25519-v1";
 
 /// version(1) mode(1) sender key(32) aux(32) signature(64)
-const ENVELOPE_LEN: usize = 1 + 1 + 32 + 32 + 64;
-const TAG_LEN: usize = 16;
+pub(crate) const ENVELOPE_LEN: usize = 1 + 1 + 32 + 32 + 64;
+pub(crate) const TAG_LEN: usize = 16;
 /// Bytes added to a plaintext by sealing (unicast adds the AEAD tag too).
 pub const OVERHEAD: usize = ENVELOPE_LEN + TAG_LEN;
 /// kind(1) announcement ephemeral(32) echo(32) signature(64)
 const HELLO_BASE_LEN: usize = 1 + ANNOUNCE_LEN + 32 + 32 + 64;
 /// ML-KEM-768 sizes (FIPS 203): encapsulation key and ciphertext.
-const KEM_EK_LEN: usize = 1184;
-const KEM_CT_LEN: usize = 1088;
+pub(crate) const KEM_EK_LEN: usize = 1184;
+pub(crate) const KEM_CT_LEN: usize = 1088;
 /// A request ends with our ML-KEM encapsulation key, a reply with the ciphertext.
 const HELLO_REQUEST_LEN: usize = HELLO_BASE_LEN + KEM_EK_LEN;
 const HELLO_REPLY_LEN: usize = HELLO_BASE_LEN + KEM_CT_LEN;
 const KEM_BINDING_DOMAIN: &[u8] = b"eyabt-e2e-kem-binding-v1";
 
 /// Lets the injected `Rng` drive the ML-KEM library.
-struct KemRng<'a>(&'a mut dyn Rng);
+pub(crate) struct KemRng<'a>(pub(crate) &'a mut dyn Rng);
 
 impl rand_core::TryRng for KemRng<'_> {
     type Error = core::convert::Infallible;
@@ -528,6 +531,16 @@ impl E2e {
     pub fn open(&self, header: &Header, payload: &[u8]) -> Result<Opened, E2eError> {
         let sender = verify_envelope(header, payload)?;
         let mode = payload[1];
+        if mode == MODE_MAIL {
+            return Err(E2eError::Malformed); // needs `MailState::open`
+        }
+        // Replay memory lasts `REPLAY_TTL_SECS`, so a signed broadcast may not
+        // stay valid longer than that.
+        if mode == MODE_SIGNED
+            && header.expires_at.saturating_sub(header.created_at) > REPLAY_TTL_SECS
+        {
+            return Err(E2eError::Expired);
+        }
         let sender_key: [u8; 32] = payload[2..34].try_into().map_err(|_| E2eError::Malformed)?;
         let aux: [u8; 32] = payload[34..66]
             .try_into()
@@ -599,7 +612,7 @@ fn fresh_secret(rng: &mut dyn Rng) -> Result<StaticSecret, E2eError> {
     Ok(StaticSecret::from(*bytes))
 }
 
-fn check_fresh(header: &Header, now: u64) -> Result<(), E2eError> {
+pub(crate) fn check_fresh(header: &Header, now: u64) -> Result<(), E2eError> {
     if now > header.expires_at || header.created_at > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
         return Err(E2eError::Expired);
     }
@@ -658,7 +671,7 @@ fn session_aux(id: &[u8; 16], counter: u64) -> [u8; 32] {
 /// The header as signed and authenticated: everything except `hop_limit`,
 /// which relays must be able to change. The payload length field is zeroed
 /// (the payload is covered separately).
-fn canonical_header(header: &Header) -> Result<Vec<u8>, E2eError> {
+pub(crate) fn canonical_header(header: &Header) -> Result<Vec<u8>, E2eError> {
     let mut h = header.clone();
     h.hop_limit = 0;
     let frame = Frame {
@@ -670,7 +683,7 @@ fn canonical_header(header: &Header) -> Result<Vec<u8>, E2eError> {
         .map_err(|_| E2eError::Malformed)
 }
 
-fn sig_message(canon: &[u8], mode: u8, aux: &[u8; 32], body: &[u8]) -> Vec<u8> {
+pub(crate) fn sig_message(canon: &[u8], mode: u8, aux: &[u8; 32], body: &[u8]) -> Vec<u8> {
     let mut m = Vec::with_capacity(SIG_DOMAIN.len() + canon.len() + 1 + 32 + body.len());
     m.extend_from_slice(SIG_DOMAIN);
     m.extend_from_slice(canon);
@@ -716,7 +729,7 @@ fn fresh_kem(rng: &mut dyn Rng) -> Result<DecapsulationKey<MlKem768>, E2eError> 
     Ok(DecapsulationKey::<MlKem768>::from_seed(seed))
 }
 
-fn aad(canon: &[u8], sender_key: &[u8; 32], aux: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn aad(canon: &[u8], sender_key: &[u8; 32], aux: &[u8; 32]) -> Vec<u8> {
     let mut a = Vec::with_capacity(canon.len() + 64);
     a.extend_from_slice(canon);
     a.extend_from_slice(sender_key);
@@ -802,6 +815,11 @@ pub fn verify_envelope(header: &Header, payload: &[u8]) -> Result<NodeId, E2eErr
         }
         (MODE_SESSION, Destination::Node(_)) => {
             if aux[24..].iter().any(|b| *b != 0) || payload.len() < ENVELOPE_LEN + TAG_LEN {
+                return Err(E2eError::Malformed);
+            }
+        }
+        (MODE_MAIL, Destination::Node(_)) => {
+            if aux[8..].iter().any(|b| *b != 0) || payload.len() < ENVELOPE_LEN + MAIL_MIN_BODY {
                 return Err(E2eError::Malformed);
             }
         }

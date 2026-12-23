@@ -4,12 +4,23 @@ use bytes::Bytes;
 use eyabt_core::{node_id_from_public_key, verify, Clock, Identity};
 use eyabt_proto::NodeId;
 use eyabt_transport::{LinkCaps, Transport, TransportError};
+use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
+use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768, Seed};
 use snow::{HandshakeState, TransportState};
 use std::collections::VecDeque;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+/// Noise XX with a pre-shared key mixed in before the last message. The "PSK" is
+/// a fresh ML-KEM-768 shared secret agreed inside the same handshake, so the
+/// record keys need both X25519 and ML-KEM to be broken.
+const NOISE_PARAMS: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
+const PSK_LOCATION: usize = 3;
+/// ML-KEM-768 sizes (FIPS 203).
+const KEM_EK_LEN: usize = 1184;
+const KEM_CT_LEN: usize = 1088;
+/// Handshake messages are not split, so the link must fit the largest one.
+const MIN_LINK_MTU: usize = 1300;
 /// Largest Noise message (protocol limit).
 const MAX_NOISE_MSG: usize = 65_535;
 const TAG_LEN: usize = 16;
@@ -123,6 +134,8 @@ enum Phase {
 
 struct State {
     phase: Phase,
+    /// The initiator's ephemeral ML-KEM key, until the reply arrives.
+    kem: Option<Box<DecapsulationKey<MlKem768>>>,
     inbox: VecDeque<Bytes>,
     inbox_bytes: usize,
     reassembly: Vec<u8>,
@@ -170,6 +183,9 @@ impl SecureLink {
         config: SecureConfig,
     ) -> Result<Self, SecureError> {
         let mtu = inner.caps().mtu.min(MAX_NOISE_MSG);
+        if mtu < MIN_LINK_MTU {
+            return Err(SecureError::LinkTooSmall(mtu));
+        }
         let chunk_len = mtu
             .checked_sub(TAG_LEN + DATA_HEADER_LEN)
             .filter(|n| *n > 0)
@@ -191,9 +207,15 @@ impl SecureLink {
         .map_err(|_| SecureError::Handshake)?;
 
         let mut scratch = vec![0u8; MAX_NOISE_MSG];
+        let mut kem = None;
         if role == Role::Initiator {
+            let mut seed = zeroize::Zeroizing::new([0u8; 64]);
+            getrandom::getrandom(&mut seed[..]).map_err(|_| SecureError::Crypto)?;
+            let dk = DecapsulationKey::<MlKem768>::from_seed(Seed::from(*seed));
+            let ek = dk.encapsulation_key().to_bytes();
+            kem = Some(Box::new(dk));
             let n = handshake
-                .write_message(&[], &mut scratch)
+                .write_message(&ek, &mut scratch)
                 .map_err(|_| SecureError::Handshake)?;
             inner
                 .send(Bytes::copy_from_slice(&scratch[..n]))
@@ -212,6 +234,7 @@ impl SecureLink {
             chunk_len,
             state: Mutex::new(State {
                 phase: Phase::Handshake(Box::new(handshake)),
+                kem,
                 inbox: VecDeque::new(),
                 inbox_bytes: 0,
                 reassembly: Vec::new(),
@@ -316,12 +339,38 @@ impl SecureLink {
         let payload_len = hs
             .read_message(message, &mut st.scratch)
             .map_err(|_| SecureError::Handshake)?;
-        if payload_len != 0 {
-            return Err(SecureError::Protocol("handshake messages carry no payload"));
-        }
+        // What this message must carry, and what our answer carries.
+        let reply = match (self.role, st.kem.take()) {
+            // Message 1 at the responder: the ML-KEM key. Answer with ciphertext.
+            (Role::Responder, None) if !hs.is_handshake_finished() => {
+                let ek: [u8; KEM_EK_LEN] = st
+                    .scratch
+                    .get(..payload_len)
+                    .and_then(|p| p.try_into().ok())
+                    .ok_or(SecureError::Protocol("expected an ML-KEM key"))?;
+                let ek = EncapsulationKey::<MlKem768>::new(&ek.into())
+                    .map_err(|_| SecureError::Handshake)?;
+                let (ct, ss) = ek.encapsulate();
+                set_psk(&mut hs, ss.into())?;
+                ct.to_vec()
+            }
+            // Message 2 at the initiator: the ciphertext.
+            (Role::Initiator, Some(dk)) => {
+                let ct: [u8; KEM_CT_LEN] = st
+                    .scratch
+                    .get(..payload_len)
+                    .and_then(|p| p.try_into().ok())
+                    .ok_or(SecureError::Protocol("expected an ML-KEM ciphertext"))?;
+                set_psk(&mut hs, dk.decapsulate(&ct.into()).into())?;
+                Vec::new()
+            }
+            // Message 3 at the responder: nothing.
+            _ if payload_len == 0 => Vec::new(),
+            _ => return Err(SecureError::Protocol("unexpected handshake payload")),
+        };
         if !hs.is_handshake_finished() && hs.is_my_turn() {
             let n = hs
-                .write_message(&[], &mut st.scratch)
+                .write_message(&reply, &mut st.scratch)
                 .map_err(|_| SecureError::Handshake)?;
             self.inner
                 .send(Bytes::copy_from_slice(&st.scratch[..n]))
@@ -498,6 +547,12 @@ fn st_parts(st: &mut State) -> Parts<'_> {
         sent: &mut st.sent,
         received: &mut st.received,
     }
+}
+
+fn set_psk(hs: &mut HandshakeState, secret: [u8; 32]) -> Result<(), SecureError> {
+    let secret = zeroize::Zeroizing::new(secret);
+    hs.set_psk(PSK_LOCATION, &secret[..])
+        .map_err(|_| SecureError::Handshake)
 }
 
 /// What each side signs: a domain tag, the session's handshake hash and the

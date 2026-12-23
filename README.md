@@ -23,6 +23,7 @@
 | `eyabt-secure` | **تشفير الوصلة**: Noise XX + إثبات هوية Ed25519 فوق أي `Transport` |
 | `eyabt-e2e` | **توقيع كل حزمة + تشفير end-to-end بـ forward secrecy** (جلسات 3DH + ratchet + ChaCha20-Poly1305)، وقاعدة قبول للجسور |
 | `eyabt-transport-tcp` | وصلة TCP حقيقية (frames بطول مسبق، thread قراءة، backpressure) |
+| `eyabt-nat` / `eyabt-transport-quic` | rendezvous و relay ونفق QUIC |
 | `eyabt-cli` | أداة سطر أوامر: تشغيل جسر (`bridge`) وعقدة تجريبية (`node`) |
 
 ## التشغيل والاختبار
@@ -63,7 +64,7 @@ eyabt-cli node --identity-file alice.key --connect 127.0.0.1:7001 --send ID_BOB:
 - `--tunnel-any-peer`: التشفير شغال لكن مش هتعرف مين على الطرف التاني.
 - أول رسالة لعقدة جديدة بتستنى مصافحة تلقائية (Hello) تعمل جلسة، والجلسة بتتجدد لوحدها كل 10 دقايق أو 1000 رسالة.
 
-**حدود صريحة (v0.5):** مفتاح السلسلة *الحالي* لو اتسرق بيكشف الرسايل لحد التجديد الجاي (مفيش DH ratchet كامل)، وتشفير الرسائل بقى hybrid post-quantum (X25519 + ML-KEM-768) لكن وصلة Noise بين الجسور والتواقيع (Ed25519) لسه كلاسيكية (ADR-0006)، والـ header (مين بيكلم مين ووقته وحجمه) ظاهر للجسور. الـ NAT traversal (QUIC punch) متجرب على loopback بس وبيشتغل مع cone NAT مش symmetric NAT، ومفيش relay (الاكتشاف التلقائي بقى عن طريق rendezvous في v0.8). التفاصيل في `docs/adr/0003-e2e-and-admission.md` و `docs/adr/0004-forward-secrecy.md`.
+**حدود صريحة (v0.5):** مفتاح السلسلة *الحالي* لو اتسرق بيكشف الرسايل لحد التجديد الجاي (مفيش DH ratchet كامل)، وتشفير الرسائل بقى hybrid post-quantum (X25519 + ML-KEM-768) ووصلة الجسور كمان hybrid من v0.10 (ADR-0009)، والتواقيع (Ed25519) لسه كلاسيكية، والـ header (مين بيكلم مين ووقته وحجمه) ظاهر للجسور. الـ NAT traversal (QUIC punch) متجرب على loopback بس وبيشتغل مع cone NAT مش symmetric NAT، ولو الاتصال المباشر فشل فيه relay اختياري (v0.9). التفاصيل في `docs/adr/0003-e2e-and-admission.md` و `docs/adr/0004-forward-secrecy.md`.
 
 ## الرخصة
 
@@ -92,3 +93,21 @@ eyabt-cli bridge --enable --identity-file a.key --tunnel-peer <ID_B> --tunnel-re
 eyabt-cli bridge --enable --identity-file b.key --tunnel-peer <ID_A> --tunnel-rendezvous SERVER_IP:7400
 ```
 السيرفر مش موثوق: الهوية بتتأكد بين الجسرين نفسهم. التفاصيل والحدود في `docs/adr/0007-rendezvous.md`.
+
+## Relay لو الاتصال المباشر فشل (v0.9)
+```bash
+eyabt-cli rendezvous --listen 0.0.0.0:7400 --relay --relay-kbps 500 --relay-pairs 20
+```
+الجسور بتجرّب الاتصال المباشر 5 ثواني الأول. لو فشل، الحزم المشفّرة بتعدّي من السيرفر وهو مش قادر يقراها.
+`--force-relay` على الجسر بيعدّي المحاولة المباشرة. التفاصيل والحدود: `docs/adr/0008-relay-fallback.md`.
+
+## الرسايل لحد offline (v0.11)
+لازم تتكلموا مرة والاتنين online (بيتبادلوا مفتاح مؤقت لوحدهم). بعدها لو المستلم مقفول:
+```bash
+eyabt-cli node --identity-file alice.key --connect <الجسر> --send <BOB_ID>:"أشوفك بكرة" --wait 6
+```
+الرسالة بتستنى مشفّرة في الجسر (لحد 7 أيام) وبتوصل أول ما bob يتصل. ملف `alice.key.mail` فيه أسرار: متبعتوش لحد.
+الحدود: `docs/adr/0010-store-and-forward.md`.
+
+## التجربة على شبكة حقيقية
+الخطوات في `docs/REAL-NETWORK-TEST.md`.

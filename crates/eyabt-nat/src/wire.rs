@@ -17,6 +17,17 @@ pub(crate) const COOKIE: u8 = 2;
 pub(crate) const REGISTER: u8 = 3;
 pub(crate) const WAIT: u8 = 4;
 pub(crate) const PEER: u8 = 5;
+/// Bridge to bridge: "can you hear me?" and "yes".
+pub(crate) const PROBE: u8 = 6;
+pub(crate) const PROBE_ACK: u8 = 7;
+/// Bridge to server: did the direct path work? Server to bridge: what to use.
+pub(crate) const REPORT: u8 = 8;
+pub(crate) const ROUTE: u8 = 9;
+pub(crate) const TOKEN_LEN: usize = 16;
+
+pub(crate) const ROUTE_DIRECT: u8 = 1;
+pub(crate) const ROUTE_RELAY: u8 = 2;
+pub(crate) const ROUTE_NONE: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Message {
@@ -43,6 +54,28 @@ pub(crate) enum Message {
         yours: SocketAddr,
         peer: SocketAddr,
         peer_id: [u8; 32],
+        /// Shared by this pair only; authenticates their probes.
+        token: [u8; TOKEN_LEN],
+    },
+    Probe {
+        nonce: u64,
+        token: [u8; TOKEN_LEN],
+    },
+    ProbeAck {
+        nonce: u64,
+        token: [u8; TOKEN_LEN],
+    },
+    Report {
+        nonce: u64,
+        cookie: [u8; COOKIE_LEN],
+        public_key: [u8; 32],
+        want: [u8; 32],
+        direct_ok: bool,
+        signature: [u8; 64],
+    },
+    Route {
+        nonce: u64,
+        route: u8,
     },
 }
 
@@ -88,6 +121,10 @@ impl Message {
             Self::Register { nonce, .. } => (REGISTER, nonce),
             Self::Wait { nonce, .. } => (WAIT, nonce),
             Self::Peer { nonce, .. } => (PEER, nonce),
+            Self::Probe { nonce, .. } => (PROBE, nonce),
+            Self::ProbeAck { nonce, .. } => (PROBE_ACK, nonce),
+            Self::Report { nonce, .. } => (REPORT, nonce),
+            Self::Route { nonce, .. } => (ROUTE, nonce),
         };
         let mut out = Vec::with_capacity(REQUEST_LEN);
         out.extend_from_slice(MAGIC);
@@ -115,12 +152,33 @@ impl Message {
                 yours,
                 peer,
                 peer_id,
+                token,
                 ..
             } => {
                 put_addr(&mut out, *yours);
                 put_addr(&mut out, *peer);
                 out.extend_from_slice(peer_id);
+                out.extend_from_slice(token);
             }
+            Self::Probe { token, .. } | Self::ProbeAck { token, .. } => {
+                out.extend_from_slice(token)
+            }
+            Self::Report {
+                cookie,
+                public_key,
+                want,
+                direct_ok,
+                signature,
+                ..
+            } => {
+                out.extend_from_slice(cookie);
+                out.extend_from_slice(public_key);
+                out.extend_from_slice(want);
+                out.push(u8::from(*direct_ok));
+                out.extend_from_slice(signature);
+                out.resize(REQUEST_LEN, 0);
+            }
+            Self::Route { route, .. } => out.push(*route),
         }
         out
     }
@@ -137,10 +195,12 @@ impl Message {
         }
         let nonce = u64::from_be_bytes(take::<8>(&mut rest)?);
         let body_len = match kind {
-            HELLO | REGISTER => REQUEST_LEN - HEADER_LEN,
+            HELLO | REGISTER | REPORT => REQUEST_LEN - HEADER_LEN,
+            PROBE | PROBE_ACK => TOKEN_LEN,
+            ROUTE => 1,
             COOKIE => COOKIE_LEN,
             WAIT => ADDR_LEN,
-            PEER => 2 * ADDR_LEN + 32,
+            PEER => 2 * ADDR_LEN + 32 + TOKEN_LEN,
             _ => return None,
         };
         if rest.len() != body_len {
@@ -175,11 +235,42 @@ impl Message {
                 nonce,
                 yours: take_addr(&mut rest)?,
             },
-            _ => Self::Peer {
+            PEER => Self::Peer {
                 nonce,
                 yours: take_addr(&mut rest)?,
                 peer: take_addr(&mut rest)?,
                 peer_id: take(&mut rest)?,
+                token: take(&mut rest)?,
+            },
+            PROBE => Self::Probe {
+                nonce,
+                token: take(&mut rest)?,
+            },
+            PROBE_ACK => Self::ProbeAck {
+                nonce,
+                token: take(&mut rest)?,
+            },
+            REPORT => {
+                let cookie = take(&mut rest)?;
+                let public_key = take(&mut rest)?;
+                let want = take(&mut rest)?;
+                let [ok] = take::<1>(&mut rest)?;
+                let signature = take(&mut rest)?;
+                if ok > 1 || !zero(rest) {
+                    return None;
+                }
+                Self::Report {
+                    nonce,
+                    cookie,
+                    public_key,
+                    want,
+                    direct_ok: ok == 1,
+                    signature,
+                }
+            }
+            _ => Self::Route {
+                nonce,
+                route: take::<1>(&mut rest)?[0],
             },
         })
     }
@@ -197,5 +288,22 @@ pub(crate) fn register_message(
     m.extend_from_slice(cookie);
     m.extend_from_slice(public_key);
     m.extend_from_slice(want);
+    m
+}
+
+/// What a path report signs.
+pub(crate) fn report_message(
+    nonce: u64,
+    cookie: &[u8; COOKIE_LEN],
+    public_key: &[u8; 32],
+    want: &[u8; 32],
+    direct_ok: bool,
+) -> Vec<u8> {
+    let mut m = b"eyabt-rendezvous-report-v1".to_vec();
+    m.extend_from_slice(&nonce.to_be_bytes());
+    m.extend_from_slice(cookie);
+    m.extend_from_slice(public_key);
+    m.extend_from_slice(want);
+    m.push(u8::from(direct_ok));
     m
 }
