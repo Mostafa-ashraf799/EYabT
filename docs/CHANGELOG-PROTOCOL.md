@@ -40,3 +40,15 @@
 - New envelope mode 3 (sealed to a signed X25519 + ML-KEM-768 prekey), mail check-in frame, bridge store-and-forward. Frame v1 and the link are unchanged. See SPEC.md and ADR-0010.
 - **Stricter:** signed broadcasts with a lifetime over one hour are now rejected (they could outlive the replay memory).
 - v0.10 nodes reject mode 3 and ignore prekey bundles as odd text; upgrade both ends.
+
+## Receipts and a persistent mailbox (2026-12-23, v0.12.0)
+- Texts now carry a message ID and are confirmed; unconfirmed ones are resent once as mail. v0.11 nodes would show the new prefix as odd text: upgrade both ends.
+- Bridges can keep the mailbox on disk (`--mailbox-file`). Frame and link formats are unchanged. See ADR-0011.
+
+## LAN discovery and neighbour relaying (2026-12-23, v0.13.0)
+- New UDP discovery protocol (`EYLD1`), opt-in. Frame, link and e2e formats are unchanged.
+- **Fix:** two nodes attached to the same `eyabt-cli` bridge could not reach each other; the bridge now passes frames between its local links (`relay_between_locals`).
+
+## Interactive chat (2026-12-24, v0.14.0)
+- No wire changes. `node --chat`, local nicknames.
+- **Fix:** text from a peer was printed raw, so it could carry terminal escape sequences. Control and text-reordering characters are now replaced before printing.

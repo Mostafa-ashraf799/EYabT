@@ -24,6 +24,10 @@ pub struct BridgeConfig {
     pub route_ttl_secs: u64,
     /// Store-and-forward: how many frames / bytes to hold for unreachable
     /// nodes (0 frames disables), and the share one node may take.
+    /// Also pass frames between local links. Needed when every neighbour has a
+    /// link of its own (like TCP); not needed when the island shares a medium
+    /// or runs its own mesh.
+    pub relay_between_locals: bool,
     pub mailbox_frames: usize,
     pub mailbox_bytes: usize,
     pub mailbox_per_destination: usize,
@@ -44,6 +48,7 @@ impl Default for BridgeConfig {
             dedup_ttl_secs: 600,
             route_capacity: 4_096,
             route_ttl_secs: 600,
+            relay_between_locals: false,
             mailbox_frames: 1_000,
             mailbox_bytes: 8 * 1024 * 1024,
             mailbox_per_destination: 64,

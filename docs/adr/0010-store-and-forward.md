@@ -11,6 +11,8 @@ Status: accepted (v0.11.0).
 * A full mailbox or replay memory refuses new entries instead of forgetting old ones.
 
 ## Honest limits
+Receipts, resending and an on-disk mailbox were added later: see ADR-0011.
+
 * The bridge mailbox is in memory: a restart loses waiting mail.
 * Weaker forward secrecy than sessions: a prekey secret stolen before deletion
   (up to 7 days) opens the mail sealed to it.

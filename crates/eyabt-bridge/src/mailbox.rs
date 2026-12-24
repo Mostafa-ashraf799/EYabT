@@ -27,6 +27,8 @@ pub(crate) struct Mailbox {
     caps: Caps,
     pub(crate) entries: VecDeque<Stored>,
     bytes: usize,
+    /// Grows whenever the content changes, so it can be saved only then.
+    pub(crate) version: u64,
 }
 
 impl Mailbox {
@@ -35,18 +37,12 @@ impl Mailbox {
             caps,
             entries: VecDeque::new(),
             bytes: 0,
+            version: 0,
         }
     }
 
     pub(crate) fn purge(&mut self, now: u64) {
-        let bytes = &mut self.bytes;
-        self.entries.retain(|e| {
-            let keep = e.expires_at >= now;
-            if !keep {
-                *bytes -= e.frame.len();
-            }
-            keep
-        });
+        self.remove_where(|e| e.expires_at < now);
     }
 
     /// Keep a frame if there is room. A full mailbox refuses new mail: what is
@@ -69,6 +65,7 @@ impl Mailbox {
         }
         self.bytes += item.frame.len();
         self.entries.push_back(item);
+        self.version += 1;
         true
     }
 
@@ -78,6 +75,7 @@ impl Mailbox {
 
     pub(crate) fn remove_where(&mut self, f: impl Fn(&Stored) -> bool) {
         let bytes = &mut self.bytes;
+        let before = self.entries.len();
         self.entries.retain(|e| {
             let gone = f(e);
             if gone {
@@ -85,5 +83,8 @@ impl Mailbox {
             }
             !gone
         });
+        if self.entries.len() != before {
+            self.version += 1;
+        }
     }
 }

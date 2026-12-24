@@ -15,7 +15,7 @@ mod mailbox;
 mod stats;
 mod types;
 
-pub use bridge::{Bridge, FrameAdmission, CHECK_IN_MAX_AGE_SECS};
+pub use bridge::{Bridge, DamagedMailbox, FrameAdmission, CHECK_IN_MAX_AGE_SECS};
 pub use config::BridgeConfig;
 pub use stats::BridgeStats;
 pub use types::{DropReason, Outcome, Side};

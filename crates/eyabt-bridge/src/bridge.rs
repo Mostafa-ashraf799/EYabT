@@ -15,6 +15,30 @@ use std::sync::Arc;
 const MAX_PER_LINK_PER_POLL: usize = 1024;
 /// A mail check-in must be this fresh, which limits replaying one.
 pub const CHECK_IN_MAX_AGE_SECS: u64 = 60;
+const MAILBOX_MAGIC: &[u8] = b"EYMB1";
+
+/// The saved mailbox is not in the expected format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DamagedMailbox;
+
+/// (still has to cross the tunnel, frame)
+fn parse_mailbox(data: &[u8]) -> Option<Vec<(bool, &[u8])>> {
+    let data = data.strip_prefix(MAILBOX_MAGIC)?;
+    let (count, mut data) = data.split_first_chunk::<4>()?;
+    let mut out = Vec::new();
+    for _ in 0..u32::from_be_bytes(*count) {
+        let (&[due], rest) = data.split_first_chunk::<1>()?;
+        let (len, rest) = rest.split_first_chunk::<4>()?;
+        let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
+        if due > 1 || len > rest.len() {
+            return None;
+        }
+        let (frame, rest) = rest.split_at(len);
+        out.push((due == 1, frame));
+        data = rest;
+    }
+    data.is_empty().then_some(out)
+}
 
 /// Decides whether a frame is authentic enough to be looked at further.
 ///
@@ -134,10 +158,14 @@ impl Bridge {
     /// Read everything waiting on all links and handle it. Returns how many
     /// frames were handled.
     pub fn poll(&mut self) -> usize {
-        let inbound = self.receive_all();
+        let (inbound, dead) = self.receive_all();
         let count = inbound.len();
-        for (frame, from) in inbound {
-            self.handle_frame(frame, from);
+        for (frame, from, origin) in inbound {
+            self.handle_from(frame, from, origin);
+        }
+        // Removed only now, so `origin` indexes stayed valid above.
+        for index in dead.into_iter().rev() {
+            self.locals.remove(index);
         }
         self.flush_to_tunnel();
         count
@@ -156,19 +184,65 @@ impl Bridge {
         let now = self.clock.now_secs();
         self.mailbox.purge(now);
         let mut done = Vec::new();
+        let mut sent = 0u64;
         for entry in self.mailbox.entries.iter_mut().filter(|e| e.tunnel_due) {
             if self.tunnel.send(entry.frame.clone()).is_err() {
                 break;
             }
             entry.tunnel_due = false;
-            self.stats.delivered_late += 1;
+            sent += 1;
             // Delivered for good if we know the recipient is over there.
             if self.routes.lookup(&entry.destination, now) == Some(Side::Tunnel) {
                 done.push((entry.source, entry.packet_id));
             }
         }
+        self.stats.delivered_late += sent;
+        self.mailbox.version += sent;
         self.mailbox
             .remove_where(|e| done.contains(&(e.source, e.packet_id)));
+    }
+
+    /// Changes whenever the mailbox content does.
+    pub fn mailbox_version(&self) -> u64 {
+        self.mailbox.version
+    }
+
+    /// Serialize the mailbox. Bodies stay sealed, but it shows who is waiting
+    /// for mail from whom, so keep it private.
+    pub fn export_mailbox(&self) -> Vec<u8> {
+        let mut out = MAILBOX_MAGIC.to_vec();
+        out.extend_from_slice(&(self.mailbox.entries.len() as u32).to_be_bytes());
+        for e in &self.mailbox.entries {
+            out.push(u8::from(e.tunnel_due));
+            out.extend_from_slice(&(e.frame.len() as u32).to_be_bytes());
+            out.extend_from_slice(&e.frame);
+        }
+        out
+    }
+
+    /// Load what [`Bridge::export_mailbox`] wrote and return how many frames
+    /// were kept. Each frame is checked again, as if it had just arrived, so set
+    /// the admission filter first. A damaged file imports nothing.
+    pub fn import_mailbox(&mut self, data: &[u8]) -> Result<usize, DamagedMailbox> {
+        let items = parse_mailbox(data).ok_or(DamagedMailbox)?;
+        let now = self.clock.now_secs();
+        let before = self.mailbox.entries.len();
+        for (tunnel_due, frame) in items {
+            let Ok((header, payload_len)) = decode_header(frame) else {
+                continue;
+            };
+            if frame.len() != HEADER_LEN + payload_len
+                || header.expires_at < now
+                || !self
+                    .admission
+                    .as_ref()
+                    .is_some_and(|a| a.admit(&header, &frame[HEADER_LEN..]))
+            {
+                continue;
+            }
+            self.store(&header, frame, tunnel_due, now);
+        }
+        Ok(self.mailbox.entries.len() - before)
     }
 
     /// A node on the island says "I am here": hand over what was waiting.
@@ -228,31 +302,47 @@ impl Bridge {
 
     /// Handle one frame that arrived from `from`.
     pub fn handle_frame(&mut self, frame: Bytes, from: Side) -> Outcome {
+        self.handle_from(frame, from, None)
+    }
+
+    /// `origin` is the local link the frame came in on, so it is not sent back.
+    fn handle_from(&mut self, frame: Bytes, from: Side, origin: Option<usize>) -> Outcome {
         let now = self.clock.now_secs();
-        let outcome = self.process(frame, from, now);
+        let outcome = self.process(frame, from, origin, now);
         self.stats.record(&outcome);
         outcome
     }
 
-    fn receive_all(&mut self) -> Vec<(Bytes, Side)> {
+    /// Waiting frames with their origin, and the local links that have died.
+    #[allow(clippy::type_complexity)]
+    fn receive_all(&mut self) -> (Vec<(Bytes, Side, Option<usize>)>, Vec<usize>) {
         let mut out = Vec::new();
         let mut errors = 0u64;
         let mut dead = Vec::new();
         for (index, link) in self.locals.iter().enumerate() {
-            if !drain(link.as_ref(), Side::Local, &mut out, &mut errors) {
+            if !drain(
+                link.as_ref(),
+                Side::Local,
+                Some(index),
+                &mut out,
+                &mut errors,
+            ) {
                 dead.push(index);
             }
         }
-        drain(self.tunnel.as_ref(), Side::Tunnel, &mut out, &mut errors);
+        drain(
+            self.tunnel.as_ref(),
+            Side::Tunnel,
+            None,
+            &mut out,
+            &mut errors,
+        );
         self.stats.recv_errors += errors;
         // A local link that reports an error is gone (its neighbour left): drop it.
-        for index in dead.into_iter().rev() {
-            self.locals.remove(index);
-        }
-        out
+        (out, dead)
     }
 
-    fn process(&mut self, frame: Bytes, from: Side, now: u64) -> Outcome {
+    fn process(&mut self, frame: Bytes, from: Side, origin: Option<usize>, now: u64) -> Outcome {
         use DropReason as D;
         let drop = Outcome::Dropped;
 
@@ -335,7 +425,22 @@ impl Bridge {
             return drop(D::RateLimited);
         }
 
+        // Neighbours on their own links only hear each other through us.
+        let relayed = self.config.relay_between_locals
+            && from == Side::Local
+            && match header.destination {
+                Destination::Broadcast => true,
+                Destination::Node(id) => self.routes.lookup(&id, now) != Some(Side::Tunnel),
+            }
+            && self.send_to_locals(&Bytes::from(out.clone()), origin);
+
         let Some(target) = target else {
+            if relayed {
+                // The recipient may have left just now: keep a copy as well.
+                self.store(&header, &out, false, now);
+                self.accept(&header, from, now);
+                return Outcome::Forwarded(Side::Local);
+            }
             // Nowhere to send it. The recipient may collect it here later.
             if self.store(&header, &out, false, now) {
                 self.accept(&header, from, now);
@@ -356,6 +461,10 @@ impl Bridge {
             if self.store(&header, &out, target == Side::Tunnel, now) {
                 self.accept(&header, from, now);
                 return Outcome::Stored;
+            }
+            if relayed {
+                self.accept(&header, from, now);
+                return Outcome::Forwarded(Side::Local);
             }
             // Not recorded as seen, so a retry after the link returns is allowed.
             return drop(D::SendFailed);
@@ -389,24 +498,33 @@ impl Bridge {
     fn send_to(&self, target: Side, frame: Bytes) -> bool {
         match target {
             Side::Tunnel => self.tunnel.send(frame).is_ok(),
-            Side::Local => {
-                let mut delivered = false;
-                for link in &self.locals {
-                    if link.send(frame.clone()).is_ok() {
-                        delivered = true;
-                    }
-                }
-                delivered
+            Side::Local => self.send_to_locals(&frame, None),
+        }
+    }
+
+    /// Send on every local link except `skip`. `true` if any took it.
+    fn send_to_locals(&self, frame: &Bytes, skip: Option<usize>) -> bool {
+        let mut delivered = false;
+        for (index, link) in self.locals.iter().enumerate() {
+            if Some(index) != skip && link.send(frame.clone()).is_ok() {
+                delivered = true;
             }
         }
+        delivered
     }
 }
 
 /// Read what is waiting on `link`. Returns `false` if the link reported an error.
-fn drain(link: &dyn Transport, side: Side, out: &mut Vec<(Bytes, Side)>, errors: &mut u64) -> bool {
+fn drain(
+    link: &dyn Transport,
+    side: Side,
+    origin: Option<usize>,
+    out: &mut Vec<(Bytes, Side, Option<usize>)>,
+    errors: &mut u64,
+) -> bool {
     for _ in 0..MAX_PER_LINK_PER_POLL {
         match link.try_recv() {
-            Ok(Some(frame)) => out.push((frame, side)),
+            Ok(Some(frame)) => out.push((frame, side, origin)),
             Ok(None) => return true,
             Err(_) => {
                 *errors += 1;

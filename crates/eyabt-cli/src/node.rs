@@ -9,11 +9,16 @@
 //! **Offline delivery:** once two nodes have a session they swap prekey bundles.
 //! Later, if a peer does not answer within a few seconds, the text is sealed to
 //! its bundle and a bridge holds it until the peer checks in.
+//!
+//! **Receipts:** every text carries an ID and the recipient confirms it. A text
+//! sent on a session that gets no receipt is sent once more as offline mail; the
+//! recipient shows it only once.
 
+use crate::files::write_private;
 use crate::{OsRng, SystemClock};
 use bytes::Bytes;
 use eyabt_core::{Clock, Identity};
-use eyabt_e2e::{E2e, E2eError, MailState};
+use eyabt_e2e::{E2e, E2eError, MailState, MessageId, MAX_MAIL_LIFETIME_SECS};
 use eyabt_proto::{
     decode, encode, Destination, Flags, Frame, Header, NodeId, PacketId, PayloadType,
 };
@@ -21,8 +26,7 @@ use eyabt_transport::Transport;
 use eyabt_transport_tcp::TcpLink;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +45,12 @@ const OFFLINE_AFTER: Duration = Duration::from_secs(3);
 const CHECK_IN_EVERY: Duration = Duration::from_secs(30);
 /// Marks a sealed message that carries a prekey bundle rather than text.
 const BUNDLE_MAGIC: &[u8] = b"\0EYPK1";
+/// Plaintext prefixes of a text (`magic || id || text`) and of its receipt.
+const TEXT_MAGIC: &[u8] = b"\0EYTX1";
+const RECEIPT_MAGIC: &[u8] = b"\0EYRC1";
+/// No receipt this long after a session send: send it again as offline mail.
+const RESEND_AFTER: Duration = Duration::from_secs(4);
+const MAX_UNCONFIRMED: usize = 256;
 
 /// A message received and verified by a [`NodeClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +65,16 @@ pub struct Received {
 
 #[derive(Default)]
 struct Pending {
-    queues: HashMap<NodeId, VecDeque<(String, Instant)>>,
+    queues: HashMap<NodeId, VecDeque<(MessageId, String, Instant)>>,
     last_hello: HashMap<NodeId, Instant>,
+}
+
+/// Sent on a session, waiting for its receipt.
+struct Unconfirmed {
+    id: MessageId,
+    to: NodeId,
+    text: String,
+    sent: Instant,
 }
 
 /// A demo node that talks to a bridge (or another node) over TCP.
@@ -72,6 +90,8 @@ pub struct NodeClient {
     state_path: Option<PathBuf>,
     last_check_in: Mutex<Instant>,
     mailed: AtomicU64,
+    unconfirmed: Mutex<VecDeque<Unconfirmed>>,
+    delivered: Mutex<Vec<(NodeId, MessageId)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -115,6 +135,8 @@ impl NodeClient {
             state_path,
             last_check_in: Mutex::new(Instant::now()),
             mailed: AtomicU64::new(0),
+            unconfirmed: Mutex::new(VecDeque::new()),
+            delivered: Mutex::new(Vec::new()),
         };
         node.check_in()?;
         Ok(node)
@@ -130,6 +152,11 @@ impl NodeClient {
         lock(&self.mail)
             .mail_deadline(peer, SystemClock.now_secs())
             .is_some()
+    }
+
+    /// Peers we can write to while they are away.
+    pub fn contacts(&self) -> Vec<NodeId> {
+        lock(&self.mail).contacts(SystemClock.now_secs()).collect()
     }
 
     /// Ask the bridge for mail that was waiting for us.
@@ -157,33 +184,60 @@ impl NodeClient {
     }
 
     /// Seal `text` to the peer's prekey right away, without waiting for a session.
-    pub fn send_offline(&self, to: NodeId, text: &str) -> io::Result<()> {
+    pub fn send_offline(&self, to: NodeId, text: &str) -> io::Result<MessageId> {
+        if !self.can_mail(&to) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no prekey for this peer yet: talk to it once while it is online",
+            ));
+        }
+        let id = self.new_message(to)?;
+        self.mail_text(to, id, text)?;
+        Ok(id)
+    }
+
+    /// Recipients' confirmations that arrived since the last call.
+    pub fn take_delivered(&self) -> Vec<(NodeId, MessageId)> {
+        std::mem::take(&mut *lock(&self.delivered))
+    }
+
+    fn new_message(&self, to: NodeId) -> io::Result<MessageId> {
+        let id = self.next_packet_id().0;
+        let mut mail = lock(&self.mail);
+        mail.await_receipt(id, to, SystemClock.now_secs() + MAX_MAIL_LIFETIME_SECS);
+        self.save(&mail)?;
+        Ok(id)
+    }
+
+    fn mail_text(&self, to: NodeId, id: MessageId, text: &str) -> io::Result<()> {
+        self.mail_body(to, &tagged(TEXT_MAGIC, id, text.as_bytes()))?;
+        self.mailed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn mail_body(&self, to: NodeId, body: &[u8]) -> io::Result<()> {
         let now = SystemClock.now_secs();
         let (header, payload) = {
             let mail = lock(&self.mail);
-            let deadline = mail.mail_deadline(&to, now).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "no prekey for this peer yet: talk to it once while it is online",
-                )
-            })?;
+            let deadline = mail
+                .mail_deadline(&to, now)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no prekey"))?;
             let header = Header {
                 flags: Flags::STORE_AND_FORWARD,
                 expires_at: deadline,
                 ..self.header(PayloadType::Message, to)
             };
             let payload = mail
-                .seal(&self.identity, &header, text.as_bytes(), &mut OsRng)
+                .seal(&self.identity, &header, body, &mut OsRng)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             (header, payload)
         };
-        self.mailed.fetch_add(1, Ordering::SeqCst);
         self.transmit(&Frame { header, payload })
     }
 
     fn save(&self, mail: &MailState) -> io::Result<()> {
         match &self.state_path {
-            Some(path) => save_state(path, &mail.to_bytes()),
+            Some(path) => write_private(path, &mail.to_bytes()),
             None => Ok(()),
         }
     }
@@ -199,7 +253,7 @@ impl NodeClient {
 
     /// Send `text` to `to`. If we do not have their keys yet, ask for them and
     /// hold the text until they answer.
-    pub fn send_text(&self, to: NodeId, text: &str) -> io::Result<()> {
+    pub fn send_text(&self, to: NodeId, text: &str) -> io::Result<MessageId> {
         if to == self.id() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -212,8 +266,11 @@ impl NodeClient {
             if self.e2e.needs_rekey(&to) {
                 self.maybe_hello(to)?;
             }
-            return self.send_sealed(to, text);
+            let id = self.new_message(to)?;
+            self.send_on_session(to, id, text.to_string())?;
+            return Ok(id);
         }
+        let id = self.new_message(to)?;
         {
             let mut p = lock(&self.pending);
             if !p.queues.contains_key(&to) && p.queues.len() >= MAX_QUEUED_PEERS {
@@ -223,9 +280,10 @@ impl NodeClient {
             if q.len() >= MAX_QUEUED_PER_PEER {
                 q.pop_front(); // keep the newest
             }
-            q.push_back((text.to_string(), Instant::now()));
+            q.push_back((id, text.to_string(), Instant::now()));
         }
-        self.maybe_hello(to)
+        self.maybe_hello(to)?;
+        Ok(id)
     }
 
     /// Next verified text message, if any. Anything that fails verification is
@@ -233,6 +291,7 @@ impl NodeClient {
     pub fn try_recv(&self) -> io::Result<Option<Received>> {
         self.retry_hellos()?;
         self.mail_the_overdue()?;
+        self.mail_the_unconfirmed()?;
         if lock(&self.last_check_in).elapsed() >= CHECK_IN_EVERY {
             self.check_in()?;
         }
@@ -243,6 +302,10 @@ impl NodeClient {
                 Err(e) => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e)),
             };
             let Ok(frame) = decode(bytes) else { continue };
+            // Links are shared: what is addressed to someone else is not ours.
+            if matches!(frame.header.destination, Destination::Node(to) if to != self.id()) {
+                continue;
+            }
             match frame.header.payload_type {
                 PayloadType::Control => self.on_hello(&frame)?,
                 PayloadType::Message => {
@@ -293,12 +356,95 @@ impl NodeClient {
             }
             return Ok(None);
         }
+        let mut text = &opened.plaintext[..];
+        if let Some(rest) = text.strip_prefix(RECEIPT_MAGIC) {
+            if let Ok(id) = MessageId::try_from(rest) {
+                self.on_receipt(opened.sender, id)?;
+            }
+            return Ok(None);
+        }
+        if let Some(rest) = text.strip_prefix(TEXT_MAGIC) {
+            let Some((id, rest)) = rest.split_first_chunk::<16>() else {
+                return Ok(None);
+            };
+            let first = {
+                let mut mail = lock(&self.mail);
+                let first = mail.first_time(opened.sender, *id, SystemClock.now_secs());
+                self.save(&mail)?;
+                first
+            };
+            // Confirm repeats too: the earlier receipt may not have arrived.
+            let receipt = tagged(RECEIPT_MAGIC, *id, b"");
+            if is_mail && self.can_mail(&opened.sender) {
+                self.mail_body(opened.sender, &receipt)?;
+            } else if self.e2e.has_session(&opened.sender) {
+                self.send_sealed(opened.sender, &receipt)?;
+            }
+            if !first {
+                return Ok(None);
+            }
+            text = rest;
+        }
         Ok(Some(Received {
             source: opened.sender,
             hop_limit: frame.header.hop_limit,
-            text: String::from_utf8_lossy(&opened.plaintext).into_owned(),
+            text: String::from_utf8_lossy(text).into_owned(),
             encrypted: opened.encrypted,
         }))
+    }
+
+    fn on_receipt(&self, from: NodeId, id: MessageId) -> io::Result<()> {
+        // Release `mail` before locking `unconfirmed`: the resend path takes them
+        // in the other order.
+        let ours = {
+            let mut mail = lock(&self.mail);
+            let ours = mail.take_receipt(&id, from);
+            if ours {
+                self.save(&mail)?;
+            }
+            ours
+        };
+        if ours {
+            lock(&self.unconfirmed).retain(|u| u.id != id);
+            lock(&self.delivered).push((from, id));
+        }
+        Ok(())
+    }
+
+    /// A session send that was never confirmed goes out again, once, as mail.
+    fn mail_the_unconfirmed(&self) -> io::Result<()> {
+        let due: Vec<Unconfirmed> = {
+            let mut waiting = lock(&self.unconfirmed);
+            let mut due = Vec::new();
+            let mut i = 0;
+            while i < waiting.len() {
+                if waiting[i].sent.elapsed() >= RESEND_AFTER && self.can_mail(&waiting[i].to) {
+                    due.extend(waiting.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            due
+        };
+        for u in due {
+            self.mail_text(u.to, u.id, &u.text)?;
+        }
+        Ok(())
+    }
+
+    fn send_on_session(&self, to: NodeId, id: MessageId, text: String) -> io::Result<()> {
+        self.send_sealed(to, &tagged(TEXT_MAGIC, id, text.as_bytes()))?;
+        let mut waiting = lock(&self.unconfirmed);
+        if waiting.len() >= MAX_UNCONFIRMED {
+            waiting.pop_front();
+        }
+        waiting.push_back(Unconfirmed {
+            id,
+            to,
+            text,
+            sent: Instant::now(),
+        });
+        Ok(())
     }
 
     /// Texts that waited too long for a session go out as mail.
@@ -308,7 +454,7 @@ impl NodeClient {
             .iter()
             .filter(|(_, q)| {
                 q.front()
-                    .is_some_and(|(_, at)| at.elapsed() >= OFFLINE_AFTER)
+                    .is_some_and(|(_, _, at)| at.elapsed() >= OFFLINE_AFTER)
             })
             .map(|(to, _)| *to)
             .collect();
@@ -317,8 +463,8 @@ impl NodeClient {
                 continue;
             }
             let queued = lock(&self.pending).queues.remove(&to);
-            for (text, _) in queued.into_iter().flatten() {
-                self.send_offline(to, &text)?;
+            for (id, text, _) in queued.into_iter().flatten() {
+                self.mail_text(to, id, &text)?;
             }
         }
         Ok(())
@@ -349,11 +495,11 @@ impl NodeClient {
         // We may now have a session: send whatever was waiting for one.
         if self.e2e.has_session(&outcome.peer) {
             let queued = lock(&self.pending).queues.remove(&outcome.peer);
-            for (text, _) in queued.into_iter().flatten() {
-                self.send_sealed(outcome.peer, &text)?;
-            }
-            // So the peer can write to us while we are away.
+            // Our prekey first, so the peer can confirm even if we leave.
             self.send_bundle(outcome.peer)?;
+            for (id, text, _) in queued.into_iter().flatten() {
+                self.send_on_session(outcome.peer, id, text)?;
+            }
         }
         Ok(())
     }
@@ -399,11 +545,11 @@ impl NodeClient {
 
     // ---- messages ------------------------------------------------------
 
-    fn send_sealed(&self, to: NodeId, text: &str) -> io::Result<()> {
+    fn send_sealed(&self, to: NodeId, body: &[u8]) -> io::Result<()> {
         let header = self.header(PayloadType::Message, to);
         let payload = self
             .e2e
-            .seal(&header, text.as_bytes())
+            .seal(&header, body)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         self.transmit(&Frame { header, payload })
     }
@@ -412,14 +558,9 @@ impl NodeClient {
         let Some(bundle) = lock(&self.mail).bundle(&self.identity) else {
             return Ok(());
         };
-        let header = self.header(PayloadType::Message, to);
         let mut body = BUNDLE_MAGIC.to_vec();
         body.extend_from_slice(&bundle);
-        let payload = self
-            .e2e
-            .seal(&header, &body)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        self.transmit(&Frame { header, payload })
+        self.send_sealed(to, &body)
     }
 
     fn transmit(&self, frame: &Frame) -> io::Result<()> {
@@ -478,21 +619,6 @@ fn load_state(path: &Path, now: u64) -> io::Result<MailState> {
     }
 }
 
-/// Write to a private temporary file, then rename over the old one.
-fn save_state(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+fn tagged(magic: &[u8], id: MessageId, rest: &[u8]) -> Vec<u8> {
+    [magic, &id[..], rest].concat()
 }

@@ -42,7 +42,13 @@ pub const BUNDLE_LEN: usize = 8 + 32 + KEM_EK_LEN + 8 + 32 + 64;
 const BUNDLE_DOMAIN: &[u8] = b"eyabt-prekey-v1";
 const MAIL_DOMAIN: &[u8] = b"eyabt-e2e-mail-v1";
 const MAIL_BODY_MIN: usize = 32 + KEM_CT_LEN + TAG_LEN;
-const STATE_VERSION: u8 = 1;
+const STATE_VERSION: u8 = 2;
+const MAX_AWAITED: usize = 1_024;
+const MAX_HANDLED: usize = 8_192;
+const MAX_HANDLED_PER_SENDER: usize = 512;
+
+/// Identifies one text across resends, so it is shown once and can be confirmed.
+pub type MessageId = [u8; 16];
 const MAX_PREKEYS: usize = 16;
 const MAX_CONTACTS: usize = 256;
 const MAX_SEEN: usize = 8_192;
@@ -87,6 +93,10 @@ pub struct MailState {
     contacts: HashMap<NodeId, Contact>,
     /// packet id -> (expires_at, sender)
     seen: HashMap<PacketId, (u64, NodeId)>,
+    /// Messages we sent and want a receipt for: id -> (recipient, expires_at)
+    awaited: HashMap<MessageId, (NodeId, u64)>,
+    /// Messages already shown: (sender, id) -> expires_at
+    handled: HashMap<(NodeId, MessageId), u64>,
 }
 
 fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8], E2eError> {
@@ -152,15 +162,67 @@ impl MailState {
         Self::default()
     }
 
+    /// Expect a receipt for `id` from `peer` until `expires_at`. When full,
+    /// the entry closest to expiry is forgotten (only its receipt is lost).
+    pub fn await_receipt(&mut self, id: MessageId, peer: NodeId, expires_at: u64) {
+        if self.awaited.len() >= MAX_AWAITED && !self.awaited.contains_key(&id) {
+            let soonest = self
+                .awaited
+                .iter()
+                .min_by_key(|(_, v)| v.1)
+                .map(|(k, _)| *k);
+            if let Some(k) = soonest {
+                self.awaited.remove(&k);
+            }
+        }
+        self.awaited.insert(id, (peer, expires_at));
+    }
+
+    /// A receipt for `id` arrived from `from`. `true` if we were waiting for
+    /// exactly that; anyone else's receipt changes nothing.
+    pub fn take_receipt(&mut self, id: &MessageId, from: NodeId) -> bool {
+        if self.awaited.get(id).is_some_and(|(peer, _)| *peer == from) {
+            self.awaited.remove(id);
+            return true;
+        }
+        false
+    }
+
+    /// Record a message from `from`. `false` if it was already recorded (the
+    /// sender sent it again because our receipt did not reach it in time).
+    pub fn first_time(&mut self, from: NodeId, id: MessageId, now: u64) -> bool {
+        let key = (from, id);
+        if self.handled.contains_key(&key) {
+            return false;
+        }
+        // Each sender only pushes out its own old entries, unless all are full.
+        let theirs = self.handled.keys().filter(|(s, _)| *s == from).count();
+        if theirs >= MAX_HANDLED_PER_SENDER || self.handled.len() >= MAX_HANDLED {
+            let oldest = self
+                .handled
+                .iter()
+                .filter(|((s, _), _)| theirs < MAX_HANDLED_PER_SENDER || *s == from)
+                .min_by_key(|(_, expires)| **expires)
+                .map(|(k, _)| *k);
+            if let Some(k) = oldest {
+                self.handled.remove(&k);
+            }
+        }
+        self.handled.insert(key, now + MAX_MAIL_LIFETIME_SECS);
+        true
+    }
+
     /// Delete expired secrets and records, and make a new prekey if the newest
     /// one is getting old. Returns `true` if the state changed (save it).
     pub fn maintain(&mut self, now: u64, rng: &mut dyn Rng) -> bool {
-        let before = (self.prekeys.len(), self.contacts.len(), self.seen.len());
+        let before = self.sizes();
         // Keep a little past expiry to allow for clock differences.
         self.prekeys.retain(|p| p.valid_until + 300 > now);
         self.contacts.retain(|_, c| c.valid_until > now);
         self.seen.retain(|_, (expires, _)| *expires >= now);
-        let mut changed = before != (self.prekeys.len(), self.contacts.len(), self.seen.len());
+        self.awaited.retain(|_, (_, expires)| *expires >= now);
+        self.handled.retain(|_, expires| *expires >= now);
+        let mut changed = before != self.sizes();
         let newest = self.prekeys.iter().map(|p| p.valid_until).max();
         if newest.is_none_or(|v| v < now + PREKEY_LIFETIME_SECS - PREKEY_ROTATE_SECS) {
             let mut secret = Zeroizing::new([0u8; 32]);
@@ -178,6 +240,16 @@ impl MailState {
             changed = true;
         }
         changed
+    }
+
+    fn sizes(&self) -> [usize; 5] {
+        [
+            self.prekeys.len(),
+            self.contacts.len(),
+            self.seen.len(),
+            self.awaited.len(),
+            self.handled.len(),
+        ]
     }
 
     /// Our newest prekey, signed, to give to people who may write to us.
@@ -224,6 +296,14 @@ impl MailState {
             },
         );
         Ok(())
+    }
+
+    /// Peers whose prekey we hold and that is still valid.
+    pub fn contacts(&self, now: u64) -> impl Iterator<Item = NodeId> + '_ {
+        self.contacts
+            .iter()
+            .filter(move |(_, c)| c.valid_until > now)
+            .map(|(id, _)| *id)
     }
 
     /// The latest time mail to `peer` may be set to expire, if we can write to them.
@@ -394,13 +474,27 @@ impl MailState {
             out.extend_from_slice(&expires.to_be_bytes());
             out.extend_from_slice(&sender.0);
         }
+        out.extend_from_slice(&(self.awaited.len() as u32).to_be_bytes());
+        for (id, (peer, expires)) in &self.awaited {
+            out.extend_from_slice(id);
+            out.extend_from_slice(&peer.0);
+            out.extend_from_slice(&expires.to_be_bytes());
+        }
+        out.extend_from_slice(&(self.handled.len() as u32).to_be_bytes());
+        for ((sender, id), expires) in &self.handled {
+            out.extend_from_slice(&sender.0);
+            out.extend_from_slice(id);
+            out.extend_from_slice(&expires.to_be_bytes());
+        }
         out
     }
 
     /// Load what [`MailState::to_bytes`] wrote. Anything odd is an error.
     pub fn from_bytes(mut data: &[u8], now: u64) -> Result<Self, E2eError> {
         let data = &mut data;
-        if array::<1>(data)? != [STATE_VERSION] {
+        // Version 1 (v0.11) is the same without the two receipt tables.
+        let [version] = array::<1>(data)?;
+        if version != 1 && version != STATE_VERSION {
             return Err(E2eError::Malformed);
         }
         let count = |data: &mut &[u8], max: usize| -> Result<usize, E2eError> {
@@ -430,6 +524,20 @@ impl MailState {
             let expires = u64::from_be_bytes(array(data)?);
             let sender = NodeId(array(data)?);
             state.seen.insert(id, (expires, sender));
+        }
+        if version >= 2 {
+            for _ in 0..count(data, MAX_AWAITED)? {
+                let id: MessageId = array(data)?;
+                let peer = NodeId(array(data)?);
+                let expires = u64::from_be_bytes(array(data)?);
+                state.awaited.insert(id, (peer, expires));
+            }
+            for _ in 0..count(data, MAX_HANDLED)? {
+                let sender = NodeId(array(data)?);
+                let id: MessageId = array(data)?;
+                let expires = u64::from_be_bytes(array(data)?);
+                state.handled.insert((sender, id), expires);
+            }
         }
         if !data.is_empty() {
             return Err(E2eError::Malformed);

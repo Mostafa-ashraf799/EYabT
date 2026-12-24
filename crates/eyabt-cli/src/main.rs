@@ -10,16 +10,20 @@
 
 use eyabt_bridge::BridgeConfig;
 use eyabt_cli::{
-    ensure_loopback_or_allowed, load_or_create, parse_node_id_hex, BridgeRunner, NodeClient, OsRng,
-    SystemClock, TunnelMode,
+    ensure_loopback_or_allowed, load_or_create, parse_node_id_hex, printable, BridgeRunner, Chat,
+    NodeClient, OsRng, SystemClock, TunnelMode,
 };
+use eyabt_core::Rng;
+use eyabt_nat::lan;
 use eyabt_nat::{Limits, Options, RelayLimits, Rendezvous, Route};
 use eyabt_secure::SecureConfig;
 use std::collections::HashMap;
+use std::io::{BufRead, Read};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -63,6 +67,9 @@ BRIDGE OPTIONS:
   --tunnel-rendezvous ADDR
                          automatic NAT traversal (QUIC): meet the pinned --tunnel-peer
                          at this rendezvous server; replaces listen/connect/punch
+  --discoverable         let nodes on the local network find this bridge
+  --discovery-port N     UDP port for that [7401]
+  --mailbox-file PATH    keep waiting offline mail on disk across restarts
   --tunnel-local ADDR    UDP address to use with --tunnel-rendezvous [0.0.0.0:0]
   --rendezvous-wait N    how long to wait for the other bridge, seconds [60]
   --force-relay          skip the direct path and use the server's relay
@@ -81,7 +88,10 @@ NODE OPTIONS:
    which holds secrets.)
   --send ID:TEXT         send TEXT to the node with 64-hex ID (repeatable); the
                          message is signed and end-to-end encrypted
-  --wait N               keep listening for N seconds after sending [5]
+  --chat                 type and receive in one window (--to WHO to start)
+  --connect auto         find a discoverable bridge (--bridge ID picks a specific one)
+  --wait N               keep listening for N seconds after sending [5]; 6 or more
+                         lets an unconfirmed message be resent as offline mail
   --insecure-plaintext   allow a non-loopback address (the link is not encrypted;
                          message bodies still are, headers are not)
 ";
@@ -177,6 +187,7 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
             "insecure-plaintext",
             "tunnel-any-peer",
             "force-relay",
+            "discoverable",
         ],
         &[
             "local-listen",
@@ -190,6 +201,8 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
             "tunnel-rendezvous",
             "tunnel-local",
             "rendezvous-wait",
+            "mailbox-file",
+            "discovery-port",
         ],
     )?;
 
@@ -332,12 +345,35 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
     let config = BridgeConfig {
         enabled: true,
         allow_broadcast: flags.has("allow-broadcast"),
+        // Each TCP neighbour has its own link, so we pass frames between them.
+        relay_between_locals: true,
         ..BridgeConfig::default()
     };
     let mut runner = BridgeRunner::new(config, local_addr, tunnel, identity.clone(), secure_config)
         .map_err(|e| format!("cannot listen on {local_addr}: {e}"))?;
 
+    if let Some(path) = flags.one("mailbox-file")? {
+        let restored = runner
+            .set_mailbox_file(Path::new(path))
+            .map_err(|e| format!("mailbox: {e}"))?;
+        println!("mailbox: kept in {path} ({restored} waiting frame(s) restored)");
+    }
     println!("bridge ON — local neighbours: {local_addr}");
+    if flags.has("discoverable") {
+        let port = discovery_port(&flags)?;
+        // Broadcasts only reach a socket bound to the wildcard address.
+        let ip = if local_addr.ip().is_loopback() {
+            [127, 0, 0, 1]
+        } else {
+            [0, 0, 0, 0]
+        };
+        runner
+            .set_discoverable(SocketAddr::from((ip, port)))
+            .map_err(|e| format!("discovery on udp port {port}: {e}"))?;
+        println!("discoverable: answering on udp port {port}");
+    } else if flags.has("discovery-port") {
+        return Err("--discovery-port needs --discoverable".into());
+    }
     println!(
         "node id: {}{}",
         identity.node_id(),
@@ -387,6 +423,7 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    runner.save_mailbox().map_err(|e| format!("mailbox: {e}"))?;
     Ok(())
 }
 
@@ -442,18 +479,30 @@ fn run_rendezvous(args: &[String]) -> Result<(), String> {
 fn run_node(args: &[String]) -> Result<(), String> {
     let flags = Flags::parse(
         args,
-        &["insecure-plaintext"],
-        &["identity-file", "connect", "send", "wait"],
+        &["insecure-plaintext", "chat"],
+        &[
+            "to",
+            "identity-file",
+            "connect",
+            "send",
+            "wait",
+            "bridge",
+            "discovery-port",
+        ],
     )?;
     let identity_path = flags
         .one("identity-file")?
         .ok_or("--identity-file is required")?;
     let (identity, _) = load_or_create(Path::new(identity_path))?;
     let identity = Arc::new(identity);
-    let addr = parse_addr(
-        flags.one("connect")?.ok_or("--connect is required")?,
-        "--connect",
-    )?;
+    let connect = flags.one("connect")?.ok_or("--connect is required")?;
+    let addr = if connect == "auto" {
+        find_bridge(&flags)?
+    } else if flags.has("bridge") || flags.has("discovery-port") {
+        return Err("--bridge and --discovery-port need --connect auto".into());
+    } else {
+        parse_addr(connect, "--connect")?
+    };
     ensure_loopback_or_allowed(&addr, flags.has("insecure-plaintext"))?;
     let wait = flags
         .one("wait")?
@@ -475,9 +524,24 @@ fn run_node(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("cannot connect to {addr}: {e}"))?;
     println!("node {} connected to {addr}", identity.node_id());
 
+    if flags.has("chat") {
+        if !sends.is_empty() {
+            return Err("--chat and --send do not go together".into());
+        }
+        let names_file = format!("{identity_path}.names");
+        let chat = Chat::new(node, names_file.into()).map_err(|e| e.to_string())?;
+        return run_chat(chat, flags.one("to")?, Duration::from_secs(wait));
+    }
+    if flags.has("to") {
+        return Err("--to needs --chat".into());
+    }
+
+    let mut unconfirmed = Vec::new();
     for (to, text) in &sends {
-        node.send_text(*to, text)
+        let id = node
+            .send_text(*to, text)
             .map_err(|e| format!("send to {to} failed: {e}"))?;
+        unconfirmed.push(id);
         println!("queued for {}…: {text}", &to.to_string()[..16]);
     }
 
@@ -490,12 +554,27 @@ fn run_node(args: &[String]) -> Result<(), String> {
                     &msg.source.to_string()[..16],
                     if msg.encrypted { ", encrypted" } else { "" },
                     msg.hop_limit,
-                    msg.text
+                    printable(&msg.text)
                 );
             }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
             Err(e) => return Err(format!("connection lost: {e}")),
         }
+        for (from, id) in node.take_delivered() {
+            let when = if unconfirmed.contains(&id) {
+                ""
+            } else {
+                " (sent in an earlier run)"
+            };
+            unconfirmed.retain(|u| *u != id);
+            println!("delivered to {}…{when}", &from.to_string()[..16]);
+        }
+    }
+    if !unconfirmed.is_empty() {
+        println!(
+            "{} message(s) not confirmed yet; run the node again later to see receipts",
+            unconfirmed.len()
+        );
     }
     if node.mailed() > 0 {
         println!(
@@ -508,6 +587,114 @@ fn run_node(args: &[String]) -> Result<(), String> {
             "rejected {} frame(s) that failed verification",
             node.rejected()
         );
+    }
+    Ok(())
+}
+
+fn discovery_port(flags: &Flags) -> Result<u16, String> {
+    match flags.one("discovery-port")? {
+        None => Ok(lan::DISCOVERY_PORT),
+        Some(text) => text
+            .parse()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| format!("--discovery-port: '{text}' is not a port")),
+    }
+}
+
+/// Look for a discoverable bridge: on this machine first, then by broadcast.
+fn find_bridge(flags: &Flags) -> Result<SocketAddr, String> {
+    let port = discovery_port(flags)?;
+    let wanted = flags.one("bridge")?.map(parse_node_id_hex).transpose()?;
+    let mut found = Vec::new();
+    for ip in [[127, 0, 0, 1], [255, 255, 255, 255]] {
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let target = SocketAddr::from((ip, port));
+        match lan::find(target, nonce, wanted, Duration::from_secs(1)) {
+            Ok(list) => found = list,
+            // No network to broadcast on is not fatal if nothing else is wrong.
+            Err(e) => eprintln!("discovery via {target}: {e}"),
+        }
+        if !found.is_empty() {
+            break;
+        }
+    }
+    match found.as_slice() {
+        [] => {
+            Err("no bridge found; start one with --discoverable, or give --connect IP:PORT".into())
+        }
+        [one] => {
+            println!("found bridge {} at {}", one.id, one.addr);
+            Ok(one.addr)
+        }
+        many => {
+            let list: Vec<String> = many
+                .iter()
+                .map(|f| format!("  {} at {}", f.id, f.addr))
+                .collect();
+            Err(format!(
+                "several bridges answered; choose one with --bridge ID:\n{}",
+                list.join("\n")
+            ))
+        }
+    }
+}
+
+/// Typed lines go out, incoming ones are printed. After the input ends, keep
+/// listening for `linger` so answers and receipts can still arrive.
+fn run_chat(mut chat: Chat, to: Option<&str>, linger: Duration) -> Result<(), String> {
+    let lost = |e: std::io::Error| format!("connection lost: {e}");
+    let show = |lines: Vec<String>| lines.iter().for_each(|l| println!("{l}"));
+    println!("chat: type and press Enter; /help for commands");
+    if let Some(who) = to {
+        show(chat.to(who).show);
+    }
+
+    // Bounded, so a huge paste waits for the network instead of piling up.
+    let (tx, rx) = mpsc::sync_channel::<String>(64);
+    thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            // One line, never more than 64 KiB of it at once.
+            match (&mut input).take(64 * 1024).read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if tx
+                .send(String::from_utf8_lossy(&bytes).into_owned())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let mut input_ended: Option<Instant> = None;
+    loop {
+        match rx.try_recv() {
+            Ok(line) => {
+                let reply = chat.line(&line).map_err(lost)?;
+                show(reply.show);
+                if reply.quit {
+                    break;
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                input_ended.get_or_insert_with(Instant::now);
+            }
+        }
+        show(chat.poll().map_err(lost)?);
+        if input_ended.is_some_and(|t| t.elapsed() >= linger) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if chat.unconfirmed() > 0 {
+        println!("* {} message(s) not confirmed yet", chat.unconfirmed());
     }
     Ok(())
 }

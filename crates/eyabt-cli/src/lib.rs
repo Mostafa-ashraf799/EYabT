@@ -12,10 +12,14 @@
 
 #![forbid(unsafe_code)]
 
+mod chat;
+mod files;
 mod identity;
 mod node;
 mod runner;
 
+pub use chat::{printable, Chat, Reply, CHAT_HELP};
+pub use eyabt_e2e::MessageId;
 pub use identity::{load_or_create, parse_node_id_hex, OsRng};
 pub use node::{NodeClient, Received};
 pub use runner::{ensure_loopback_or_allowed, BridgeRunner, TunnelMode};

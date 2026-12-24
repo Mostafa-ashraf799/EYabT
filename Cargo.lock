@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-bridge"
-version = "0.11.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "eyabt-core",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-cli"
-version = "0.11.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "eyabt-bridge",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-core"
-version = "0.11.0"
+version = "0.14.0"
 dependencies = [
  "ed25519-dalek",
  "eyabt-proto",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-e2e"
-version = "0.11.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-nat"
-version = "0.11.0"
+version = "0.14.0"
 dependencies = [
  "eyabt-core",
  "eyabt-proto",
@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-proto"
-version = "0.11.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "thiserror",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-secure"
-version = "0.11.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "eyabt-bridge",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport"
-version = "0.11.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "thiserror",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport-quic"
-version = "0.11.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "eyabt-transport",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport-tcp"
-version = "0.11.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "eyabt-transport",

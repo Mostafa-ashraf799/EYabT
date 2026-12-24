@@ -34,7 +34,7 @@ mod seal;
 mod session;
 
 pub use directory::{KeyAnnouncement, PeerKeys};
-pub use mail::{MailState, BUNDLE_LEN, MAX_MAIL_LIFETIME_SECS, PREKEY_LIFETIME_SECS};
+pub use mail::{MailState, MessageId, BUNDLE_LEN, MAX_MAIL_LIFETIME_SECS, PREKEY_LIFETIME_SECS};
 pub use seal::{
     admit, verify_envelope, E2e, E2eError, HelloOutcome, Opened, HELLO_REPLY, HELLO_REQUEST,
     MAX_CLOCK_SKEW_SECS, OVERHEAD,

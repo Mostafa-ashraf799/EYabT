@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-EYabT-1.0
+use crate::files::write_private;
 use crate::OsRng;
 use crate::SystemClock;
 use bytes::Bytes;
 use eyabt_bridge::{Bridge, BridgeConfig};
 use eyabt_core::Identity;
+use eyabt_nat::lan::Responder;
 use eyabt_nat::{discover_with, Discovery, NatError, Options, Route};
 use eyabt_proto::NodeId;
 use eyabt_secure::{PeerHandle, Role, SecureConfig, SecureLink};
@@ -13,6 +15,7 @@ use eyabt_transport_tcp::TcpLink;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -195,7 +198,18 @@ pub struct BridgeRunner {
     /// Incoming tunnel connections still proving who they are (listen mode).
     pending: Vec<(IpAddr, SecureLink)>,
     local_slots: HashMap<IpAddr, Arc<AtomicUsize>>,
+    mailbox_file: Option<MailboxFile>,
+    responder: Option<Responder>,
 }
+
+struct MailboxFile {
+    path: PathBuf,
+    saved_version: u64,
+    last_save: Instant,
+}
+
+/// Longest a change waits before reaching the disk (and the most a crash loses).
+const SAVE_EVERY: Duration = Duration::from_secs(1);
 
 impl BridgeRunner {
     pub fn new(
@@ -226,7 +240,53 @@ impl BridgeRunner {
             peer: None,
             pending: Vec::new(),
             local_slots: HashMap::new(),
+            mailbox_file: None,
+            responder: None,
         })
+    }
+
+    /// Keep waiting mail in `path` across restarts, loading what is there now.
+    /// Returns how many frames were restored. A damaged file is an error.
+    pub fn set_mailbox_file(&mut self, path: &Path) -> io::Result<usize> {
+        let restored = match std::fs::read(path) {
+            Ok(data) => self.bridge.import_mailbox(&data).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} is not a valid mailbox file", path.display()),
+                )
+            })?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        write_private(path, &self.bridge.export_mailbox())?;
+        self.mailbox_file = Some(MailboxFile {
+            path: path.to_path_buf(),
+            saved_version: self.bridge.mailbox_version(),
+            last_save: Instant::now(),
+        });
+        Ok(restored)
+    }
+
+    /// Write the mailbox now if it changed.
+    pub fn save_mailbox(&mut self) -> io::Result<()> {
+        let version = self.bridge.mailbox_version();
+        if let Some(file) = &mut self.mailbox_file {
+            if file.saved_version != version {
+                file.last_save = Instant::now();
+                write_private(&file.path, &self.bridge.export_mailbox())?;
+                file.saved_version = version;
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer local-network queries received on UDP `listen`, so nodes can
+    /// find this bridge. Returns the UDP address in use.
+    pub fn set_discoverable(&mut self, listen: SocketAddr) -> io::Result<SocketAddr> {
+        let responder = Responder::bind(listen, self.local_addr()?.port())?;
+        let addr = responder.local_addr()?;
+        self.responder = Some(responder);
+        Ok(addr)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -255,9 +315,23 @@ impl BridgeRunner {
     /// One round of work: accept neighbours, maintain the tunnel, forward frames.
     /// Returns how many frames were handled.
     pub fn tick(&mut self) -> usize {
+        if let Some(responder) = &mut self.responder {
+            responder.poll(&self.identity);
+        }
         self.accept_locals();
         self.maintain_tunnel();
-        self.bridge.poll()
+        let handled = self.bridge.poll();
+        let due = self
+            .mailbox_file
+            .as_ref()
+            .is_some_and(|f| f.last_save.elapsed() >= SAVE_EVERY);
+        if due {
+            // Keep carrying traffic if the disk fails; the next round retries.
+            if let Err(e) = self.save_mailbox() {
+                eprintln!("could not save the mailbox: {e}");
+            }
+        }
+        handled
     }
 
     fn accept_locals(&mut self) {

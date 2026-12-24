@@ -696,3 +696,77 @@ fn mail_waits_for_the_tunnel_to_come_back() {
     n.bridge1.poll();
     assert!(t2.try_recv().unwrap().is_none());
 }
+
+#[test]
+fn the_mailbox_survives_a_bridge_restart() {
+    let mut old = mailbox_net(no_unknown_forwarding());
+    old.bridge1.handle_frame(mail(1, 5, 1).bytes(), Side::Local);
+    let saved = old.bridge1.export_mailbox();
+
+    let mut new = mailbox_net(no_unknown_forwarding());
+    assert_eq!(new.bridge1.import_mailbox(&saved), Ok(1));
+    let out = new
+        .bridge1
+        .handle_frame(check_in(5, 2).bytes(), Side::Local);
+    assert_eq!(out, Outcome::CheckedIn(1));
+    assert_eq!(drain_link(&new.a), 1);
+}
+
+#[test]
+fn a_saved_mailbox_is_checked_again_on_load() {
+    let mut old = mailbox_net(no_unknown_forwarding());
+    old.bridge1.handle_frame(mail(1, 5, 1).bytes(), Side::Local);
+    let saved = old.bridge1.export_mailbox();
+
+    // Truncated or padded: nothing is imported.
+    let mut new = mailbox_net(no_unknown_forwarding());
+    for len in 0..saved.len() {
+        assert!(new.bridge1.import_mailbox(&saved[..len]).is_err(), "{len}");
+    }
+    let mut padded = saved.clone();
+    padded.push(0);
+    assert!(new.bridge1.import_mailbox(&padded).is_err());
+    assert_eq!(new.bridge1.mailbox_len(), 0);
+
+    // A frame edited on disk into something the filter refuses is skipped.
+    let mut edited = saved.clone();
+    let at = edited.windows(6).position(|w| w == b"opaque").unwrap();
+    edited.truncate(at - HEADER_LEN);
+    let forged = Spec {
+        payload: b"forged",
+        ..mail(1, 5, 2)
+    }
+    .bytes();
+    let len_at = edited.len() - 4;
+    edited[len_at..].copy_from_slice(&(forged.len() as u32).to_be_bytes());
+    edited.extend_from_slice(&forged);
+    assert_eq!(new.bridge1.import_mailbox(&edited), Ok(0));
+
+    // So is expired mail, and everything when nothing can authenticate it.
+    new.clock.advance(4000);
+    assert_eq!(new.bridge1.import_mailbox(&saved), Ok(0));
+    let mut unfiltered = net(no_unknown_forwarding());
+    assert_eq!(unfiltered.bridge1.import_mailbox(&saved), Ok(0));
+}
+
+#[test]
+fn local_neighbours_are_relayed_only_when_asked_and_never_echoed() {
+    for relay in [false, true] {
+        let mut n = mailbox_net(BridgeConfig {
+            relay_between_locals: relay,
+            ..open()
+        });
+        // a2 speaks, so it is known to be local.
+        n.a2.send(Spec::new(2, 9, 1).bytes()).unwrap();
+        n.bridge1.poll();
+        drain_link(&n.a);
+        drain_link(&n.a2);
+        n.a.send(Spec::new(1, 2, 2).bytes()).unwrap();
+        n.bridge1.poll();
+        assert_eq!(drain_link(&n.a2), usize::from(relay));
+        assert_eq!(drain_link(&n.a), 0);
+        // Known-local traffic stays off the tunnel.
+        n.bridge2.poll();
+        assert_eq!(drain_link(&n.b), 1, "only the first, unknown destination");
+    }
+}

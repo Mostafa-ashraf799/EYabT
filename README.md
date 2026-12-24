@@ -109,5 +109,33 @@ eyabt-cli node --identity-file alice.key --connect <الجسر> --send <BOB_ID>:
 الرسالة بتستنى مشفّرة في الجسر (لحد 7 أيام) وبتوصل أول ما bob يتصل. ملف `alice.key.mail` فيه أسرار: متبعتوش لحد.
 الحدود: `docs/adr/0010-store-and-forward.md`.
 
+من v0.12 المرسل بيشوف `delivered to …` لما الرسالة توصل، ولو الجسر اتشغّل بـ `--mailbox-file bridge.mbox` البريد المستني بيفضل بعد إعادة تشغيله. التفاصيل: `docs/adr/0011-receipts-and-persistent-mailbox.md`.
+
+## من غير كتابة عناوين على نفس الشبكة (v0.13)
+على جهاز الجسر:
+```bash
+eyabt-cli bridge --enable --identity-file br.key --tunnel-any-peer --tunnel-listen 127.0.0.1:7100 \
+    --local-listen 0.0.0.0:7001 --insecure-plaintext --discoverable
+```
+على أي جهاز تاني في نفس الشبكة:
+```bash
+eyabt-cli node --identity-file me.key --connect auto --insecure-plaintext --wait 30
+```
+`--insecure-plaintext` لأن الوصلة المحلية نفسها مش مشفّرة (الرسايل مشفّرة، الـ header لأ). التفاصيل: `docs/adr/0012-lan-discovery-and-local-relay.md`.
+
+## الشات (v0.14)
+```bash
+eyabt-cli node --identity-file me.key --connect auto --insecure-plaintext --chat
+```
+| الأمر | بيعمل إيه |
+|---|---|
+| `/me` | يطبع الـ ID بتاعك (ابعته لصاحبك) |
+| `/add ahmed <ID>` | تسمّي الـ ID باسم |
+| `/to ahmed` | تختار مين تكلمه |
+| `/peers` | مين تعرفهم |
+| `/quit` | خروج |
+
+أي سطر تاني بيتبعت. لو حد كلمك وإنت لسه ماخترتش، ردك بيروحله. الأسماء محفوظة في `me.key.names`.
+
 ## التجربة على شبكة حقيقية
 الخطوات في `docs/REAL-NETWORK-TEST.md`.

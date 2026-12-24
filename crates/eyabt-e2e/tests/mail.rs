@@ -244,3 +244,37 @@ fn damaged_state_is_an_error_not_a_panic() {
     assert!(MailState::from_bytes(&extra, NOW).is_err());
     assert!(MailState::from_bytes(&[1, 0xff, 0xff, 0xff, 0xff], NOW).is_err());
 }
+
+#[test]
+fn only_the_recipient_can_confirm_a_message() {
+    let mut p = pair();
+    let (bob, eve) = (p.bob.node_id(), ident(3).node_id());
+    p.alice_mail.await_receipt([9; 16], bob, NOW + 100);
+    p.alice_mail = MailState::from_bytes(&p.alice_mail.to_bytes(), NOW).unwrap();
+    assert!(!p.alice_mail.take_receipt(&[9; 16], eve));
+    assert!(!p.alice_mail.take_receipt(&[8; 16], bob));
+    assert!(p.alice_mail.take_receipt(&[9; 16], bob));
+    assert!(!p.alice_mail.take_receipt(&[9; 16], bob));
+}
+
+#[test]
+fn a_resent_message_is_shown_once() {
+    let mut p = pair();
+    let (bob, eve) = (p.bob.node_id(), ident(3).node_id());
+    assert!(p.alice_mail.first_time(bob, [1; 16], NOW));
+    p.alice_mail = MailState::from_bytes(&p.alice_mail.to_bytes(), NOW).unwrap();
+    assert!(!p.alice_mail.first_time(bob, [1; 16], NOW));
+    // IDs are per sender, so one peer cannot hide another's message.
+    assert!(p.alice_mail.first_time(eve, [1; 16], NOW));
+}
+
+#[test]
+fn version_1_state_still_loads() {
+    let mut p = pair();
+    let mut old = p.bob_mail.to_bytes().to_vec();
+    old.truncate(old.len() - 8); // the two empty receipt tables
+    old[0] = 1;
+    p.bob_mail = MailState::from_bytes(&old, NOW).unwrap();
+    let (h, payload) = p.seal(1, b"upgrade");
+    assert!(p.open(&h, &payload, NOW).is_ok());
+}
