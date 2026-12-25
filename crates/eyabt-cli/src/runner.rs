@@ -3,10 +3,11 @@ use crate::OsRng;
 use crate::SystemClock;
 use bytes::Bytes;
 use eyabt_bridge::{Bridge, BridgeConfig};
-use eyabt_core::Identity;
+use eyabt_core::{Clock, Identity, Rng};
+use eyabt_e2e::E2e;
 use eyabt_nat::lan::Responder;
 use eyabt_nat::{discover_with, Discovery, NatError, Options, Route};
-use eyabt_proto::NodeId;
+use eyabt_proto::{encode, Destination, Flags, Frame, Header, NodeId, PacketId, PayloadType};
 use eyabt_sdk::write_private;
 use eyabt_secure::{PeerHandle, Role, SecureConfig, SecureLink};
 use eyabt_transport::{ClosedLink, LinkCaps, Transport, TransportError};
@@ -17,12 +18,14 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How many local neighbours one bridge accepts (bounds memory and threads).
 const DEFAULT_MAX_LOCALS: usize = 64;
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+/// How often a relay speaks on a link it opened.
+const KEEPALIVE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Unauthenticated tunnel connections kept at once, in total and per remote IP.
 /// Each costs a few key exchanges at most and dies after the handshake timeout.
@@ -37,6 +40,8 @@ const MAX_PENDING_LOCALS_PER_IP: usize = 4;
 
 /// How the tunnel to the remote bridge is established.
 pub enum TunnelMode {
+    /// No tunnel: a mesh relay that only passes frames between its neighbours.
+    Off,
     /// Wait for the remote bridge to connect to us.
     Listen(TcpListener),
     /// Connect out to the remote bridge, retrying when the link drops.
@@ -189,7 +194,7 @@ pub struct BridgeRunner {
     pending: Vec<(IpAddr, SecureLink)>,
     local_slots: HashMap<IpAddr, Arc<AtomicUsize>>,
     pending_locals: Vec<(IpAddr, SecureLink)>,
-    serial: Vec<SerialSlot>,
+    dialed: Vec<Slot>,
     mailbox_file: Option<MailboxFile>,
     responder: Option<Responder>,
 }
@@ -233,7 +238,7 @@ impl BridgeRunner {
             pending: Vec::new(),
             local_slots: HashMap::new(),
             pending_locals: Vec::new(),
-            serial: Vec::new(),
+            dialed: Vec::new(),
             mailbox_file: None,
             responder: None,
         })
@@ -292,7 +297,7 @@ impl BridgeRunner {
         match &self.tunnel_mode {
             TunnelMode::Listen(l) => l.local_addr().ok(),
             TunnelMode::Quic { endpoint, dial, .. } if !*dial => endpoint.local_addr().ok(),
-            TunnelMode::Connect { .. } | TunnelMode::Quic { .. } => None,
+            TunnelMode::Off | TunnelMode::Connect { .. } | TunnelMode::Quic { .. } => None,
         }
     }
 
@@ -313,7 +318,7 @@ impl BridgeRunner {
             responder.poll(&self.identity);
         }
         self.accept_locals();
-        self.drive_serial();
+        self.drive_links();
         self.maintain_tunnel();
         let handled = self.bridge.poll();
         let due = self
@@ -331,59 +336,102 @@ impl BridgeRunner {
 
     /// Also serve a neighbour on a serial device (e.g. Bluetooth RFCOMM).
     pub fn add_serial(&mut self, device: &Path) -> io::Result<()> {
-        let identity = self.identity.clone();
-        let link = serial_link(identity, device)?;
-        self.serial.push(SerialSlot {
-            device: device.to_path_buf(),
-            state: SerialState::Handshake(Box::new(link)),
+        let link = open_link(self.identity.clone(), &Source::Serial(device.to_path_buf()))?;
+        self.dialed.push(Slot {
+            source: Source::Serial(device.to_path_buf()),
+            state: SlotState::Handshake(Box::new(link)),
             retry_at: Instant::now(),
         });
         Ok(())
     }
 
-    fn drive_serial(&mut self) {
-        for slot in &mut self.serial {
-            match std::mem::replace(&mut slot.state, SerialState::Down) {
-                SerialState::Down => {
+    /// Join another relay (or bridge) as a neighbour and keep reconnecting, so
+    /// frames travel on through it. `pin` is the only identity accepted there.
+    pub fn add_peer(&mut self, addr: SocketAddr, pin: Option<NodeId>) {
+        self.dialed.push(Slot {
+            source: Source::Tcp(addr, pin),
+            state: SlotState::Down,
+            retry_at: Instant::now(),
+        });
+    }
+
+    /// How many of the links we open ourselves are up.
+    pub fn peers_up(&self) -> usize {
+        self.dialed
+            .iter()
+            .filter(|s| matches!(s.state, SlotState::Up { .. }))
+            .count()
+    }
+
+    fn drive_links(&mut self) {
+        for slot in &mut self.dialed {
+            let dialed = matches!(slot.source, Source::Tcp(..));
+            match std::mem::replace(&mut slot.state, SlotState::Down) {
+                SlotState::Down => {
                     if Instant::now() >= slot.retry_at {
-                        // Opening a port can block (the terminal layer may wait
-                        // for old output), so it happens off the bridge thread.
+                        // Connecting or opening a port can block, so it happens
+                        // off the bridge thread.
                         let (tx, rx) = mpsc::channel();
                         let identity = self.identity.clone();
-                        let device = slot.device.clone();
+                        let source = slot.source.clone();
                         std::thread::spawn(move || {
-                            let _ = tx.send(serial_link(identity, &device).map(Box::new));
+                            let _ = tx.send(open_link(identity, &source).map(Box::new));
                         });
-                        slot.state = SerialState::Opening(rx);
+                        slot.state = SlotState::Opening(rx);
                     }
                 }
-                SerialState::Opening(rx) => match rx.try_recv() {
-                    Ok(Ok(link)) => slot.state = SerialState::Handshake(link),
-                    Err(mpsc::TryRecvError::Empty) => slot.state = SerialState::Opening(rx),
+                SlotState::Opening(rx) => match rx.try_recv() {
+                    Ok(Ok(link)) => slot.state = SlotState::Handshake(link),
+                    Err(mpsc::TryRecvError::Empty) => slot.state = SlotState::Opening(rx),
                     _ => slot.retry_at = Instant::now() + RECONNECT_INTERVAL,
                 },
-                SerialState::Handshake(link) => {
+                SlotState::Handshake(link) => {
                     link.advance_handshake();
                     if let Some(peer) = link.peer().filter(|_| link.is_ready()) {
                         let open = Arc::new(AtomicBool::new(true));
-                        let shared = Shared {
-                            link: *link,
-                            open: open.clone(),
+                        let link = Arc::new(Mutex::new(*link));
+                        let shared = Box::new(Shared {
+                            link: link.clone(),
+                            _alive: open.clone(),
+                        });
+                        if dialed {
+                            self.bridge.add_dialed_peer(shared, peer);
+                        } else {
+                            self.bridge.add_local_peer(shared, peer);
+                        }
+                        slot.state = SlotState::Up {
+                            alive: open,
+                            link,
+                            hello_at: Instant::now(),
                         };
-                        self.bridge.add_local_peer(Box::new(shared), peer);
-                        slot.state = SerialState::Up(open);
                     } else if link.failure().is_some() || !link.is_open() {
                         slot.retry_at = Instant::now() + RECONNECT_INTERVAL;
                     } else {
-                        slot.state = SerialState::Handshake(link);
+                        slot.state = SlotState::Handshake(link);
                     }
                 }
-                SerialState::Up(open) => {
-                    // The bridge drops the link when it dies; then we reopen.
-                    if Arc::strong_count(&open) > 1 {
-                        slot.state = SerialState::Up(open);
+                SlotState::Up {
+                    alive,
+                    link,
+                    mut hello_at,
+                } => {
+                    // The bridge drops its half when the link dies; then we reopen.
+                    if Arc::strong_count(&alive) > 1 {
+                        // Say who we are now and then, or the other relay
+                        // drops a quiet link.
+                        if dialed && Instant::now() >= hello_at {
+                            hello_at = Instant::now() + KEEPALIVE;
+                            if let Some(frame) = keepalive(&self.identity) {
+                                let _ = lock(&link).send(frame);
+                            }
+                        }
+                        slot.state = SlotState::Up {
+                            alive,
+                            link,
+                            hello_at,
+                        };
                     } else {
-                        slot.retry_at = Instant::now();
+                        slot.retry_at = Instant::now() + RECONNECT_INTERVAL;
                     }
                 }
             }
@@ -458,6 +506,7 @@ impl BridgeRunner {
 
     fn maintain_tunnel(&mut self) {
         match &self.tunnel_mode {
+            TunnelMode::Off => {}
             TunnelMode::Listen(_) => self.maintain_listener(),
             TunnelMode::Connect { .. } => self.maintain_connector(),
             TunnelMode::Quic { dial, .. } => {
@@ -489,7 +538,7 @@ impl BridgeRunner {
                     accepted.push((Box::new(link), from.ip()));
                 }
             }
-            TunnelMode::Connect { .. } => {}
+            TunnelMode::Off | TunnelMode::Connect { .. } => {}
         }
         let ready = self.bridge.tunnel_is_ready();
         for (link, ip) in accepted {
@@ -564,50 +613,93 @@ impl BridgeRunner {
     }
 }
 
-struct SerialSlot {
-    device: PathBuf,
-    state: SerialState,
+struct Slot {
+    source: Source,
+    state: SlotState,
     retry_at: Instant,
 }
 
-enum SerialState {
+#[derive(Clone)]
+enum Source {
+    /// A port a neighbour connects to: we answer.
+    Serial(PathBuf),
+    /// A relay we connect to.
+    Tcp(SocketAddr, Option<NodeId>),
+}
+
+enum SlotState {
     Down,
     Opening(mpsc::Receiver<io::Result<Box<SecureLink>>>),
     Handshake(Box<SecureLink>),
-    /// Shared with the link inside the bridge: one owner left means it is gone.
-    Up(Arc<AtomicBool>),
+    Up {
+        /// Shared with the half inside the bridge: one owner left means gone.
+        alive: Arc<AtomicBool>,
+        link: Arc<Mutex<SecureLink>>,
+        hello_at: Instant,
+    },
 }
 
 struct Shared {
-    link: SecureLink,
-    open: Arc<AtomicBool>,
+    link: Arc<Mutex<SecureLink>>,
+    _alive: Arc<AtomicBool>,
+}
+
+fn lock(link: &Mutex<SecureLink>) -> MutexGuard<'_, SecureLink> {
+    link.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Transport for Shared {
     fn caps(&self) -> LinkCaps {
-        self.link.caps()
+        lock(&self.link).caps()
     }
     fn send(&self, frame: Bytes) -> Result<(), TransportError> {
-        self.link.send(frame)
+        lock(&self.link).send(frame)
     }
     fn try_recv(&self) -> Result<Option<Bytes>, TransportError> {
-        self.link.try_recv()
+        lock(&self.link).try_recv()
     }
     fn is_open(&self) -> bool {
-        self.open.load(Ordering::SeqCst) && self.link.is_open()
+        lock(&self.link).is_open()
     }
     fn is_ready(&self) -> bool {
-        self.link.is_ready()
+        lock(&self.link).is_ready()
     }
 }
 
-fn serial_link(identity: Arc<Identity>, device: &Path) -> io::Result<SecureLink> {
-    SecureLink::new(
-        Box::new(StreamLink::open_serial(device)?),
-        Role::Responder,
-        identity,
-        Arc::new(SystemClock),
-        SecureConfig::any_peer(),
-    )
-    .map_err(io::Error::other)
+fn open_link(identity: Arc<Identity>, source: &Source) -> io::Result<SecureLink> {
+    let (transport, role, config): (Box<dyn Transport>, _, _) = match source {
+        Source::Serial(device) => (
+            Box::new(StreamLink::open_serial(device)?),
+            Role::Responder,
+            SecureConfig::any_peer(),
+        ),
+        Source::Tcp(addr, pin) => (
+            Box::new(TcpLink::connect(addr, CONNECT_TIMEOUT)?),
+            Role::Initiator,
+            pin.map_or_else(SecureConfig::any_peer, SecureConfig::pinned),
+        ),
+    };
+    SecureLink::new(transport, role, identity, Arc::new(SystemClock), config)
+        .map_err(io::Error::other)
+}
+
+/// A signed local-only check-in: proof that we are still here.
+fn keepalive(identity: &Arc<Identity>) -> Option<Bytes> {
+    let now = SystemClock.now_secs();
+    let mut id = [0u8; PacketId::LEN];
+    OsRng.fill_bytes(&mut id);
+    let header = Header {
+        payload_type: PayloadType::Message,
+        flags: Flags::NO_BRIDGE | Flags::STORE_AND_FORWARD,
+        hop_limit: 1,
+        destination: Destination::Broadcast,
+        packet_id: PacketId(id),
+        source: identity.node_id(),
+        created_at: now,
+        expires_at: now + 60,
+    };
+    let payload = E2e::new(identity.clone(), Arc::new(SystemClock))
+        .seal(&header, b"")
+        .ok()?;
+    encode(&Frame { header, payload }).ok()
 }

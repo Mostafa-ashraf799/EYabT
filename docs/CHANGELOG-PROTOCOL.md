@@ -62,3 +62,7 @@
 - New messages inside encrypted payloads, and serial record framing. Frame v1 unchanged.
   Older nodes would show application messages as odd text; update all nodes together.
 - Bridges now relay signed broadcasts between local neighbours.
+
+## Relays, key certificates, state file (2026-12-25, v0.17.0)
+- Frame v1 and the secure link are unchanged. New: `EYROT1` certificates (passed by hand),
+  `EYID1` identity files and `EYST1` state files (older state files are still read).

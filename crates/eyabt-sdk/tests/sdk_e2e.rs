@@ -338,3 +338,32 @@ fn hostile_messages_cannot_break_the_app() {
         |_, _, _, e| matches!(e, Event::Message(m) if m.text == "still here?"),
     );
 }
+
+#[test]
+fn a_blocked_node_is_not_heard_and_the_state_file_is_encrypted() {
+    let net = Net::start("block");
+    let (mut a, mut b) = (net.app(2), net.app(3));
+    let bob = b.id();
+    a.send_message(bob, "hello").unwrap();
+    run(&mut a, &mut b, |_, _, _, e| {
+        matches!(e, Event::Delivered { .. })
+    });
+    let state = std::fs::read(net.dir.join("2.mail")).unwrap();
+    assert!(state.starts_with(b"EYST1"));
+    b.node().set_blocked([a.id()].into());
+    a.send_message(bob, "again").unwrap();
+    let end = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < end {
+        for e in a.poll().unwrap() {
+            assert!(!matches!(e, Event::Delivered { .. }), "no receipt");
+        }
+        for e in b.poll().unwrap() {
+            assert!(!matches!(e, Event::Message(_)), "not shown");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(b.send_message(a.id(), "x").is_err());
+    // Another identity cannot read the state.
+    let wrong = NodeClient::connect_with_state(ident(9), &net.at, &net.dir.join("2.mail"));
+    assert!(wrong.is_err());
+}

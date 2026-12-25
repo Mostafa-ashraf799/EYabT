@@ -70,6 +70,8 @@ struct LinkState {
     expires_at: u64,
     /// Who the link itself proved to be, when it authenticates.
     peer: Option<NodeId>,
+    /// We opened it, so it has no expiry.
+    dialed: bool,
 }
 
 impl LinkState {
@@ -78,6 +80,7 @@ impl LinkState {
             limiter: RateLimit::new(config.link_burst, config.link_per_sec, now),
             expires_at: now + SILENT_LINK_SECS,
             peer: None,
+            dialed: false,
         }
     }
 }
@@ -180,6 +183,16 @@ impl Bridge {
         }
     }
 
+    /// Attach a link we chose to open to another relay. It is not dropped for
+    /// being quiet: we are the ones who decide to keep it.
+    pub fn add_dialed_peer(&mut self, link: Box<dyn Transport>, peer: NodeId) {
+        self.add_local_peer(link, peer);
+        if let Some(state) = self.link_state.last_mut() {
+            state.expires_at = u64::MAX;
+            state.dialed = true;
+        }
+    }
+
     /// Number of local links currently attached.
     pub fn local_count(&self) -> usize {
         self.locals.len()
@@ -234,7 +247,10 @@ impl Bridge {
 
     /// The link sent something authentic: let it stay.
     fn keep_link(&mut self, origin: Option<usize>, now: u64) {
-        if let Some(link) = origin.and_then(|i| self.link_state.get_mut(i)) {
+        if let Some(link) = origin
+            .and_then(|i| self.link_state.get_mut(i))
+            .filter(|l| !l.dialed)
+        {
             link.expires_at = now + IDLE_LINK_SECS;
         }
     }
@@ -321,6 +337,9 @@ impl Bridge {
         origin: Option<usize>,
         now: u64,
     ) -> Outcome {
+        if self.config.blocked.contains(&header.source) {
+            return Outcome::Dropped(DropReason::Unauthenticated);
+        }
         let fresh = header.created_at.saturating_add(CHECK_IN_MAX_AGE_SECS) >= now
             && header.created_at <= now.saturating_add(CHECK_IN_MAX_AGE_SECS);
         // Without a filter nothing proves who is asking.
@@ -477,6 +496,10 @@ impl Bridge {
         let stays_here = broadcast && !self.config.allow_broadcast;
         if stays_here && !(from == Side::Local && self.config.relay_between_locals) {
             return drop(D::BroadcastBlocked);
+        }
+
+        if self.config.blocked.contains(&header.source) {
+            return drop(D::Unauthenticated);
         }
 
         if let Some(admission) = &self.admission {

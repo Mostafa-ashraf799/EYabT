@@ -38,6 +38,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.2.17",
+ "password-hash",
+]
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -407,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-bridge"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "eyabt-core",
@@ -417,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-cli"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "eyabt-bridge",
@@ -438,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "ed25519-dalek",
  "eyabt-proto",
@@ -449,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-e2e"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -466,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-nat"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "eyabt-core",
  "eyabt-proto",
@@ -477,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-proto"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "thiserror",
@@ -485,9 +497,11 @@ dependencies = [
 
 [[package]]
 name = "eyabt-sdk"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
+ "argon2",
  "bytes",
+ "chacha20poly1305",
  "eyabt-bridge",
  "eyabt-core",
  "eyabt-e2e",
@@ -496,6 +510,7 @@ dependencies = [
  "eyabt-transport",
  "eyabt-transport-tcp",
  "getrandom 0.2.17",
+ "rpassword",
  "rustls",
  "sha2",
  "webpki-roots",
@@ -504,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-secure"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "eyabt-bridge",
@@ -520,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "thiserror",
@@ -528,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport-quic"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "eyabt-transport",
@@ -540,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport-tcp"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "eyabt-transport",
@@ -848,6 +863,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
+name = "password-hash"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
 name = "pem"
 version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1053,6 +1079,27 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fb768b4677f3225ac2d5817e9402bcac0e377ddb2c709013ff1e9728aa46c03"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1543,6 +1590,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

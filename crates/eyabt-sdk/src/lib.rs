@@ -11,6 +11,7 @@ mod files;
 mod gateway;
 mod identity;
 mod node;
+mod trust;
 mod wire;
 
 pub use app::{
@@ -21,8 +22,12 @@ pub use eyabt_e2e::MessageId;
 pub use eyabt_proto::NodeId;
 pub use files::write_private;
 pub use gateway::{GatewayPolicy, GATEWAY_SERVICE};
-pub use identity::{load_or_create, parse_node_id_hex, OsRng};
+pub use identity::{change_passphrase, load_or_create, parse_node_id_hex, OsRng, MIN_PASSPHRASE};
 pub use node::{Data, NodeClient, Received};
+pub use trust::{
+    accept_certificate, beside, load_blocked, read_certificate, revocation, rotate, set_block,
+    Change,
+};
 pub use wire::Id;
 
 use eyabt_core::Clock;

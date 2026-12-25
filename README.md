@@ -167,5 +167,31 @@ eyabt-cli api --identity-file me.key --connect serial:/dev/rfcomm0
 `sdptool` محتاج BlueZ في وضع compat. **الخطوات دي متجربتش على بلوتوث حقيقي**؛ اللي اتجرب هو
 نفس الكود على منفذ serial وهمي (pty). الشغل على Android و Windows و BLE لسه متعملش.
 
+## تعدد القفزات (v0.17)
+كل جهاز يوافق يمرر للناس يشغّل `relay` ويقول جيرانه مين. الأجهزة بتتصل بأقرب relay.
+```
+# R1
+eyabt-cli relay --enable --identity-file r1.key --local-listen 0.0.0.0:7001
+# R2 متصل بـ R1 ، و R3 متصل بـ R2 (ID بيطبعه أمر id)
+eyabt-cli relay --enable --identity-file r2.key --local-listen 0.0.0.0:7001 --peer R1_IP:7001@R1_ID
+eyabt-cli relay --enable --identity-file r3.key --local-listen 0.0.0.0:7001 --peer R2_IP:7001@R2_ID
+# alice على R1 و carol على R3 يتراسلوا عادي
+```
+حدود: أقصى 8 قفزات، والجيران بتكتبهم بنفسك (مفيش اكتشاف مسارات تلقائي)، وأي حد يوصل للبورت
+يقدر يتصل (استخدم `--block ID` لمنع حد). الـ relay بيشوف مين بيكلم مين، ومش بيقرا المحتوى.
+
+## حماية المفاتيح (v0.17)
+```
+eyabt-cli passwd  --identity-file me.key            # كلمة سر (8 حروف على الأقل)
+eyabt-cli block   --identity-file me.key --id ID    # و unblock و blocked
+eyabt-cli revoke  --identity-file me.key            # شهادة إلغاء: اعملها بدري واحفظها offline
+eyabt-cli rotate  --identity-file me.key            # مفتاح جديد + شهادة تبعتها لأصحابك
+eyabt-cli accept-certificate --identity-file me.key --certificate "EYROT1:..."
+```
+- للبرامج من غير كتابة يدوية: `EYABT_PASSPHRASE` (أي برنامج بنفس المستخدم ممكن يقراه).
+- لو نسيت كلمة السر، المفتاح راح.
+- بعد `rotate` المفتاح القديم بيفضل في `me.key.old`؛ امسحه لما تطمن.
+- ملفات الأسماء وقائمة الحظر وصندوق الجسر **مش** متشفرة.
+
 ## التجربة على شبكة حقيقية
 الخطوات في `docs/REAL-NETWORK-TEST.md`.

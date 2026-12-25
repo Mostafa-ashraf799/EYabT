@@ -17,7 +17,9 @@
 use crate::files::write_private;
 use crate::{OsRng, SystemClock};
 use bytes::Bytes;
-use eyabt_core::{Clock, Identity};
+use chacha20poly1305::aead::Aead;
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
+use eyabt_core::{Clock, Identity, Rng};
 use eyabt_e2e::{E2e, E2eError, MailState, MessageId, MAX_MAIL_LIFETIME_SECS};
 use eyabt_proto::{
     decode, encode, Destination, Flags, Frame, Header, NodeId, PacketId, PayloadType,
@@ -26,7 +28,7 @@ use eyabt_secure::{Role, SecureConfig, SecureLink};
 use eyabt_transport::Transport;
 use eyabt_transport_tcp::{StreamLink, TcpLink};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -108,6 +110,7 @@ pub struct NodeClient {
     unconfirmed: Mutex<VecDeque<Unconfirmed>>,
     delivered: Mutex<Vec<(NodeId, MessageId)>>,
     data: Mutex<Vec<Data>>,
+    blocked: Mutex<BTreeSet<NodeId>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -180,7 +183,7 @@ impl NodeClient {
     ) -> io::Result<Self> {
         let now = SystemClock.now_secs();
         let mail = match &state_path {
-            Some(path) => load_state(path, now)?,
+            Some(path) => load_state(path, now, &identity)?,
             None => MailState::new(),
         };
         let node = Self {
@@ -197,9 +200,22 @@ impl NodeClient {
             unconfirmed: Mutex::new(VecDeque::new()),
             delivered: Mutex::new(Vec::new()),
             data: Mutex::new(Vec::new()),
+            blocked: Mutex::new(BTreeSet::new()),
         };
         node.check_in()?;
         Ok(node)
+    }
+
+    /// Ignore everything from these nodes and send them nothing.
+    pub fn set_blocked(&self, blocked: BTreeSet<NodeId>) {
+        lock(&self.pending)
+            .queues
+            .retain(|to, _| !blocked.contains(to));
+        *lock(&self.blocked) = blocked;
+    }
+
+    fn is_blocked(&self, node: &NodeId) -> bool {
+        lock(&self.blocked).contains(node)
     }
 
     /// Messages sealed as offline mail so far.
@@ -255,6 +271,7 @@ impl NodeClient {
 
     /// Seal `text` to the peer's prekey right away, without waiting for a session.
     pub fn send_offline(&self, to: NodeId, text: &str) -> io::Result<MessageId> {
+        self.refuse_blocked(&to)?;
         if !self.can_mail(&to) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -269,6 +286,16 @@ impl NodeClient {
     /// Recipients' confirmations that arrived since the last call.
     pub fn take_delivered(&self) -> Vec<(NodeId, MessageId)> {
         std::mem::take(&mut *lock(&self.delivered))
+    }
+
+    fn refuse_blocked(&self, to: &NodeId) -> io::Result<()> {
+        if self.is_blocked(to) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "this node is on your block list",
+            ));
+        }
+        Ok(())
     }
 
     fn new_message(&self, to: NodeId) -> io::Result<MessageId> {
@@ -308,7 +335,7 @@ impl NodeClient {
 
     fn save(&self, mail: &MailState) -> io::Result<()> {
         match &self.state_path {
-            Some(path) => write_private(path, &mail.to_bytes()),
+            Some(path) => write_private(path, &seal_state(&self.identity, &mail.to_bytes())?),
             None => Ok(()),
         }
     }
@@ -325,6 +352,7 @@ impl NodeClient {
     /// Send `text` to `to`. If we do not have their keys yet, ask for them and
     /// hold the text until they answer.
     pub fn send_text(&self, to: NodeId, text: &str) -> io::Result<MessageId> {
+        self.refuse_blocked(&to)?;
         if to == self.id() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -359,7 +387,7 @@ impl NodeClient {
 
     /// Whether `send_data` can reach `to` now; if not, asks for their keys.
     pub fn open_session(&self, to: NodeId) -> io::Result<bool> {
-        if to == self.id() {
+        if to == self.id() || self.is_blocked(&to) {
             return Ok(false);
         }
         let ready = self.e2e.has_session(&to);
@@ -372,6 +400,7 @@ impl NodeClient {
     /// Send application data end-to-end encrypted. Needs a session
     /// ([`NodeClient::open_session`]); delivery is not confirmed.
     pub fn send_data(&self, to: NodeId, bytes: &[u8]) -> io::Result<()> {
+        self.refuse_blocked(&to)?;
         self.send_sealed(to, &[DATA_MAGIC, bytes].concat())
     }
 
@@ -416,6 +445,11 @@ impl NodeClient {
             let Ok(frame) = decode(bytes) else { continue };
             // Links are shared: what is addressed to someone else is not ours.
             if matches!(frame.header.destination, Destination::Node(to) if to != self.id()) {
+                continue;
+            }
+            // A frame claiming a blocked source is dropped whether or not it
+            // really is from them.
+            if self.is_blocked(&frame.header.source) {
                 continue;
             }
             match frame.header.payload_type {
@@ -761,17 +795,49 @@ fn secure_over(
     }
 }
 
-fn load_state(path: &Path, now: u64) -> io::Result<MailState> {
+/// The state file holds prekey secrets, so it is encrypted under a key derived
+/// from the identity: it is as safe as the identity file.
+const STATE_MAGIC: &[u8] = b"EYST1";
+const STATE_KEY: &[u8] = b"eyabt-mail-state-v1";
+
+fn seal_state(identity: &Identity, plain: &[u8]) -> io::Result<Vec<u8>> {
+    let key = identity.derive_key(STATE_KEY);
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let sealed = ChaCha20Poly1305::new((&*key).into())
+        .encrypt((&nonce).into(), plain)
+        .map_err(|_| io::Error::other("cannot encrypt the state file"))?;
+    Ok([STATE_MAGIC, &nonce, &sealed].concat())
+}
+
+/// `None` if it is not ours or was changed. Files from before encryption are
+/// read as they are.
+fn open_state(identity: &Identity, bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let Some(rest) = bytes.strip_prefix(STATE_MAGIC) else {
+        return Some(Zeroizing::new(bytes.to_vec()));
+    };
+    let (nonce, sealed) = rest.split_first_chunk::<12>()?;
+    let key = identity.derive_key(STATE_KEY);
+    ChaCha20Poly1305::new((&*key).into())
+        .decrypt(nonce.into(), sealed)
+        .ok()
+        .map(Zeroizing::new)
+}
+
+fn load_state(path: &Path, now: u64, identity: &Identity) -> io::Result<MailState> {
+    let invalid = |why: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a valid mail state file: {why}", path.display()),
+        )
+    };
     match std::fs::read(path) {
         Ok(bytes) => {
             let bytes = Zeroizing::new(bytes);
             // A damaged file is an error, never silently replaced.
-            MailState::from_bytes(&bytes, now).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} is not a valid mail state file: {e}", path.display()),
-                )
-            })
+            let plain = open_state(identity, &bytes)
+                .ok_or_else(|| invalid("damaged, or from another identity".into()))?;
+            MailState::from_bytes(&plain, now).map_err(|e| invalid(e.to_string()))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(MailState::new()),
         Err(e) => Err(e),

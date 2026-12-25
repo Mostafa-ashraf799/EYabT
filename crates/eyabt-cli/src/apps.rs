@@ -5,7 +5,8 @@
 use crate::{parse_secs, Flags};
 use eyabt_cli::{printable, NodeClient};
 use eyabt_sdk::{
-    load_or_create, parse_node_id_hex, split_page, Event, Eyabt, GatewayPolicy, NodeId,
+    accept_certificate, change_passphrase, load_blocked, load_or_create, parse_node_id_hex,
+    revocation, rotate, set_block, split_page, Event, Eyabt, GatewayPolicy, NodeId,
 };
 use std::collections::HashSet;
 use std::io::Write;
@@ -37,6 +38,7 @@ pub(crate) fn connect(flags: &Flags) -> Result<NodeClient, String> {
         }
     }
     .map_err(|e| format!("cannot connect to {target}: {e}"))?;
+    node.set_blocked(load_blocked(Path::new(identity_path))?);
     if pin.is_none() {
         eprintln!("warning: any bridge is accepted; pass --bridge ID to allow only yours");
     }
@@ -236,4 +238,68 @@ pub(crate) fn run_fetch(args: &[String]) -> Result<(), String> {
     let (kind, page) = split_page(&body);
     eprintln!("HTTP {status} {} ({} bytes)", printable(&kind), page.len());
     std::io::stdout().write_all(page).map_err(|e| e.to_string())
+}
+
+fn identity_file(flags: &Flags) -> Result<&Path, String> {
+    flags
+        .one("identity-file")?
+        .map(Path::new)
+        .ok_or_else(|| "--identity-file is required".into())
+}
+
+pub(crate) fn run_passwd(args: &[String]) -> Result<(), String> {
+    let flags = Flags::parse(args, &["remove"], &["identity-file"])?;
+    let sealed = change_passphrase(identity_file(&flags)?, flags.has("remove"))?;
+    println!(
+        "{}",
+        if sealed {
+            "the identity is now protected by your passphrase. If you forget it, it is gone."
+        } else {
+            "the passphrase was removed"
+        }
+    );
+    Ok(())
+}
+
+/// `block`, `unblock` and `blocked`.
+pub(crate) fn run_block(args: &[String], action: Option<bool>) -> Result<(), String> {
+    let flags = Flags::parse(args, &[], &["identity-file", "id"])?;
+    let file = identity_file(&flags)?;
+    match action {
+        Some(blocked) => {
+            set_block(file, peer(&flags, "id")?, blocked)?;
+            println!("done; programs already running see it after a restart");
+        }
+        None => load_blocked(file)?.iter().for_each(|id| println!("{id}")),
+    }
+    Ok(())
+}
+
+pub(crate) fn run_rotate(args: &[String]) -> Result<(), String> {
+    let flags = Flags::parse(args, &[], &["identity-file"])?;
+    let (id, certificate) = rotate(identity_file(&flags)?)?;
+    println!("new node ID: {id}");
+    println!("give your friends this certificate:\n{certificate}");
+    Ok(())
+}
+
+pub(crate) fn run_revoke(args: &[String]) -> Result<(), String> {
+    let flags = Flags::parse(args, &[], &["identity-file"])?;
+    println!("{}", revocation(identity_file(&flags)?)?);
+    eprintln!("keep it offline; give it to friends only if this key is lost or stolen");
+    Ok(())
+}
+
+pub(crate) fn run_accept(args: &[String]) -> Result<(), String> {
+    let flags = Flags::parse(args, &[], &["identity-file", "certificate"])?;
+    let text = flags
+        .one("certificate")?
+        .ok_or("--certificate is required")?;
+    let change = accept_certificate(identity_file(&flags)?, text)?;
+    println!("old ID, now blocked: {}", change.old);
+    match change.new {
+        Some(new) => println!("replaced by: {new}\ncheck with your friend that they did this"),
+        None => println!("retired with no replacement"),
+    }
+    Ok(())
 }

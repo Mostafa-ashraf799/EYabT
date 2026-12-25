@@ -41,6 +41,13 @@ USAGE:
                    (--tunnel-listen ADDR | --tunnel-connect ADDR)
                    (--tunnel-peer ID | --tunnel-any-peer) [options]
   eyabt-cli node --identity-file FILE --connect ADDR [options]
+  eyabt-cli passwd --identity-file FILE [--remove]     protect the key
+  eyabt-cli block|unblock --identity-file FILE --id ID  (and: blocked)
+  eyabt-cli rotate|revoke --identity-file FILE          new key / retire key
+  eyabt-cli accept-certificate --identity-file FILE --certificate TEXT
+  eyabt-cli relay --enable --identity-file FILE [--local-listen ADDR]
+                  [--peer ADDR[@ID]]... [--serial DEV] [--block ID]...
+                  (multi-hop: passes frames on between neighbours and relays)
   eyabt-cli send-file  LINK --to ID --file PATH
   eyabt-cli receive    LINK --from ID [--from ID] --dir DIR
   eyabt-cli gateway    LINK --user ID --host NAME [--minutes N] [--total-mb N]
@@ -109,9 +116,17 @@ NODE OPTIONS:
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("bridge") => run_bridge(&args[1..]),
+        Some("bridge") => run_bridge(&args[1..], false),
+        Some("relay") => run_bridge(&args[1..], true),
         Some("node") => run_node(&args[1..]),
         Some("api") => apps::run_api(&args[1..]),
+        Some("passwd") => apps::run_passwd(&args[1..]),
+        Some("block") => apps::run_block(&args[1..], Some(true)),
+        Some("unblock") => apps::run_block(&args[1..], Some(false)),
+        Some("blocked") => apps::run_block(&args[1..], None),
+        Some("rotate") => apps::run_rotate(&args[1..]),
+        Some("revoke") => apps::run_revoke(&args[1..]),
+        Some("accept-certificate") => apps::run_accept(&args[1..]),
         Some("send-file") => apps::run_send_file(&args[1..]),
         Some("receive") => apps::run_receive(&args[1..]),
         Some("gateway") => apps::run_gateway(&args[1..]),
@@ -193,7 +208,9 @@ fn parse_secs(text: &str, what: &str) -> Result<u64, String> {
         .map_err(|_| format!("{what}: '{text}' is not a whole number of seconds"))
 }
 
-fn run_bridge(args: &[String]) -> Result<(), String> {
+/// A bridge joins two networks through a tunnel; a relay has no tunnel and
+/// passes frames between the neighbours it has and the relays it joins.
+fn run_bridge(args: &[String], relay: bool) -> Result<(), String> {
     let flags = Flags::parse(
         args,
         &[
@@ -207,6 +224,8 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
         &[
             "local-listen",
             "serial",
+            "peer",
+            "block",
             "tunnel-listen",
             "tunnel-connect",
             "run-secs",
@@ -221,6 +240,11 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
             "discovery-port",
         ],
     )?;
+
+    let tunnel_flags = args.iter().any(|a| a.starts_with("--tunnel-"));
+    if relay && tunnel_flags {
+        return Err("a relay has no tunnel; use 'bridge' for --tunnel-* options".into());
+    }
 
     if !flags.has("enable") {
         return Err(
@@ -243,6 +267,7 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
 
     let mut pinned_peer = None;
     let secure_config = match (flags.one("tunnel-peer")?, flags.has("tunnel-any-peer")) {
+        (None, false) if relay => SecureConfig::any_peer(),
         (Some(hex), false) => {
             let peer = parse_node_id_hex(hex)?;
             pinned_peer = Some(peer);
@@ -274,6 +299,7 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
     }
     let listen_or_connect = (flags.one("tunnel-listen")?, flags.one("tunnel-connect")?);
     let tunnel = match listen_or_connect {
+        _ if relay => TunnelMode::Off,
         _ if rendezvous.is_some() => {
             let server = parse_addr(rendezvous.unwrap_or_default(), "--tunnel-rendezvous")?;
             if listen_or_connect != (None, None) || punch.is_some() || !quic {
@@ -356,11 +382,30 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
         .transpose()?
         .map(Duration::from_secs);
 
+    let blocked: Result<std::collections::HashSet<NodeId>, String> = flags
+        .all("block")
+        .iter()
+        .map(|b| parse_node_id_hex(b))
+        .collect();
+    let blocked = blocked?;
+    let peers: Result<Vec<(SocketAddr, Option<NodeId>)>, String> = flags
+        .all("peer")
+        .iter()
+        .map(|p| {
+            let (addr, pin) = match p.split_once('@') {
+                Some((addr, id)) => (addr, Some(parse_node_id_hex(id)?)),
+                None => (p.as_str(), None),
+            };
+            Ok((parse_addr(addr, "--peer")?, pin))
+        })
+        .collect();
+    let peers = peers?;
     let config = BridgeConfig {
         enabled: true,
         allow_broadcast: flags.has("allow-broadcast"),
         // Each TCP neighbour has its own link, so we pass frames between them.
         relay_between_locals: true,
+        blocked,
         ..BridgeConfig::default()
     };
     let mut runner = BridgeRunner::new(config, local_addr, tunnel, identity.clone(), secure_config)
@@ -371,6 +416,13 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
             .set_mailbox_file(Path::new(path))
             .map_err(|e| format!("mailbox: {e}"))?;
         println!("mailbox: kept in {path} ({restored} waiting frame(s) restored)");
+    }
+    for (addr, pin) in peers {
+        runner.add_peer(addr, pin);
+        println!("joining the relay at {addr}");
+        if pin.is_none() {
+            println!("warning: any relay is accepted there; use --peer ADDR@ID");
+        }
     }
     for device in flags.all("serial") {
         runner
@@ -406,7 +458,11 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
     if let Some(addr) = runner.tunnel_listen_addr() {
         println!("tunnel: waiting for the remote bridge on {addr}");
     }
-    println!("tunnel: encrypted (Noise XX) and mutually authenticated");
+    if relay {
+        println!("relay ON: carrying other people's sealed frames between neighbours");
+    } else {
+        println!("tunnel: encrypted (Noise XX) and mutually authenticated");
+    }
     println!("local links: encrypted (Noise + ML-KEM); neighbours prove their node id");
 
     let started = Instant::now();
@@ -423,7 +479,7 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
             last_report = Instant::now();
             let stats = runner.bridge().stats();
             let summary = format!(
-                "tunnel {} | peer {} | local links {} | to tunnel {} | to local {} | dropped {}",
+                "tunnel {} | peer {} | local links {} | to tunnel {} | to local {} | dropped {}{}",
                 if runner.bridge().tunnel_is_ready() {
                     "up"
                 } else {
@@ -436,6 +492,10 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
                 stats.forwarded_to_tunnel,
                 stats.forwarded_to_local,
                 stats.total_dropped(),
+                match runner.peers_up() {
+                    0 => String::new(),
+                    n => format!(" | joined relays {n}"),
+                },
             );
             if summary != last_summary {
                 println!("{summary}");
@@ -555,6 +615,7 @@ fn run_node(args: &[String]) -> Result<(), String> {
         None => NodeClient::connect_with_state(identity.clone(), &addr, state),
     }
     .map_err(|e| format!("cannot connect to {addr}: {e}"))?;
+    node.set_blocked(eyabt_sdk::load_blocked(Path::new(identity_path))?);
     println!("node {} connected to {addr}", identity.node_id());
     if let Some(bridge) = node.bridge_id() {
         println!("link encrypted; bridge id {bridge}");

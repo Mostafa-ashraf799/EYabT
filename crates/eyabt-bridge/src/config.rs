@@ -32,6 +32,8 @@ pub struct BridgeConfig {
     /// send in a burst / per second, so it cannot use up everyone's budget.
     pub link_burst: u64,
     pub link_per_sec: u64,
+    /// Nodes whose frames are never carried.
+    pub blocked: std::collections::HashSet<eyabt_proto::NodeId>,
     pub mailbox_frames: usize,
     pub mailbox_bytes: usize,
     pub mailbox_per_destination: usize,
@@ -55,6 +57,7 @@ impl Default for BridgeConfig {
             relay_between_locals: false,
             link_burst: 100,
             link_per_sec: 40,
+            blocked: std::collections::HashSet::new(),
             mailbox_frames: 1_000,
             mailbox_bytes: 8 * 1024 * 1024,
             mailbox_per_destination: 64,
