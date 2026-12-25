@@ -10,11 +10,12 @@ members = [
     "crates/eyabt-transport-quic",
     "crates/eyabt-nat",
     "crates/eyabt-e2e",
+    "crates/eyabt-sdk",
     "crates/eyabt-cli",
 ]
 
 [workspace.package]
-version = "0.14.0"
+version = "0.16.0"
 edition = "2021"
 license-file = "LICENSE"
 publish = false
@@ -36,6 +37,8 @@ x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 hkdf = "0.12"
 chacha20poly1305 = "0.10"
 zeroize = "1"
+webpki-roots = "1"
+serde_json = "1"
 
 eyabt-proto = { path = "crates/eyabt-proto" }
 eyabt-core = { path = "crates/eyabt-core" }
@@ -46,3 +49,4 @@ eyabt-secure = { path = "crates/eyabt-secure" }
 eyabt-transport-quic = { path = "crates/eyabt-transport-quic" }
 eyabt-nat = { path = "crates/eyabt-nat" }
 eyabt-e2e = { path = "crates/eyabt-e2e" }
+eyabt-sdk = { path = "crates/eyabt-sdk" }

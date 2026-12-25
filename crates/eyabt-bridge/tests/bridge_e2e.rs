@@ -6,7 +6,10 @@
 //! ```
 
 use bytes::Bytes;
-use eyabt_bridge::{Bridge, BridgeConfig, DropReason, Outcome, Side, CHECK_IN_MAX_AGE_SECS};
+use eyabt_bridge::{
+    Bridge, BridgeConfig, DropReason, Outcome, Side, CHECK_IN_MAX_AGE_SECS, IDLE_LINK_SECS,
+    SILENT_LINK_SECS,
+};
 use eyabt_core::ManualClock;
 use eyabt_proto::{
     decode_header, encode, Destination, Flags, Frame, Header, NodeId, PacketId, PayloadType,
@@ -769,4 +772,94 @@ fn local_neighbours_are_relayed_only_when_asked_and_never_echoed() {
         n.bridge2.poll();
         assert_eq!(drain_link(&n.b), 1, "only the first, unknown destination");
     }
+}
+
+// ---- Attacks by a neighbour on the same bridge ----
+
+#[test]
+fn a_flooding_neighbour_cannot_starve_the_others() {
+    let mut n = mailbox_net(BridgeConfig {
+        relay_between_locals: true,
+        ..open()
+    });
+    for i in 0..600u32 {
+        let spec = Spec {
+            pid: (i % 250) as u8,
+            payload: if i < 250 { b"a" } else { b"forged" },
+            ..Spec::new(1, 9, 0)
+        };
+        n.a.send(spec.bytes()).unwrap();
+    }
+    n.bridge1.poll();
+    drain_link(&n.a2);
+    n.a2.send(Spec::new(2, 9, 251).bytes()).unwrap();
+    n.bridge1.poll();
+    n.bridge2.poll();
+    let mut from_honest = 0;
+    while let Some(f) = n.b.try_recv().unwrap() {
+        if decode_header(&f).unwrap().0.source == id(2) {
+            from_honest += 1;
+        }
+    }
+    assert_eq!(from_honest, 1, "the honest neighbour was starved");
+}
+
+#[test]
+fn waiting_mail_goes_only_to_the_link_that_asked() {
+    let mut n = mailbox_net(BridgeConfig {
+        relay_between_locals: true,
+        ..no_unknown_forwarding()
+    });
+    n.a.send(mail(1, 5, 1).bytes()).unwrap();
+    n.bridge1.poll();
+    drain_link(&n.a2);
+    n.a2.send(check_in(5, 2).bytes()).unwrap();
+    n.bridge1.poll();
+    assert_eq!(drain_link(&n.a2), 1);
+    assert_eq!(drain_link(&n.a), 0, "a neighbour was handed someone's mail");
+}
+
+#[test]
+fn silent_connections_do_not_keep_a_slot() {
+    let mut n = mailbox_net(BridgeConfig {
+        relay_between_locals: true,
+        ..open()
+    });
+    assert_eq!(n.bridge1.local_count(), 2);
+    // a2 proves itself; a only ever sends things that fail the check.
+    n.a2.send(check_in(2, 1).bytes()).unwrap();
+    let forged = Spec {
+        payload: b"forged",
+        ..Spec::new(1, 9, 2)
+    };
+    n.a.send(forged.bytes()).unwrap();
+    n.bridge1.poll();
+    n.clock.advance(SILENT_LINK_SECS + 1);
+    n.bridge1.poll();
+    assert_eq!(n.bridge1.local_count(), 1);
+    // Proven links are kept longer, but not for ever.
+    n.clock.advance(IDLE_LINK_SECS);
+    n.bridge1.poll();
+    assert_eq!(n.bridge1.local_count(), 0);
+}
+
+#[test]
+fn a_captured_check_in_is_useless_on_another_persons_link() {
+    let mut n = mailbox_net(BridgeConfig {
+        relay_between_locals: true,
+        ..no_unknown_forwarding()
+    });
+    n.a.send(mail(1, 5, 1).bytes()).unwrap();
+    n.bridge1.poll();
+    let (eve, eve_br) = MemoryLink::pair();
+    n.bridge1.add_local_peer(Box::new(eve_br), id(6));
+    eve.send(check_in(5, 2).bytes()).unwrap();
+    n.bridge1.poll();
+    assert_eq!(drain_link(&eve), 0);
+    assert_eq!(n.bridge1.mailbox_len(), 1);
+    let (owner, owner_br) = MemoryLink::pair();
+    n.bridge1.add_local_peer(Box::new(owner_br), id(5));
+    owner.send(check_in(5, 3).bytes()).unwrap();
+    n.bridge1.poll();
+    assert_eq!(drain_link(&owner), 1);
 }

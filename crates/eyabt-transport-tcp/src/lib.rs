@@ -10,6 +10,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod serial;
+pub use serial::StreamLink;
+
 use bytes::Bytes;
 use eyabt_transport::{LinkCaps, Transport, TransportError};
 use std::collections::VecDeque;

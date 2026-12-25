@@ -4,9 +4,9 @@
 //! Local names for long node IDs are kept in a small private file. Names are
 //! only ours: nothing a peer says can set or change one.
 
-use crate::files::write_private;
 use crate::{parse_node_id_hex, MessageId, NodeClient};
 use eyabt_proto::NodeId;
+use eyabt_sdk::write_private;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::PathBuf;
@@ -15,8 +15,9 @@ const MAX_NAMES: usize = 256;
 const MAX_NAME_CHARS: usize = 24;
 /// Longest line that is sent.
 const MAX_LINE_CHARS: usize = 4_000;
-/// Fewest hex digits that may stand for an ID.
-const MIN_PREFIX: usize = 4;
+/// Fewest hex digits that may stand for an ID. Anyone can make keys until a
+/// short prefix matches a friend's; 64 bits is out of reach.
+const MIN_PREFIX: usize = 16;
 
 pub const CHAT_HELP: &str = "\
   /to WHO         talk to WHO (a name, an ID, or the start of a known ID)
@@ -32,7 +33,8 @@ pub fn printable(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\t' => ' ',
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            // Line separators and the characters that reorder text.
+            '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
             c if c.is_control() => '\u{fffd}',
             c => c,
         })
@@ -40,7 +42,7 @@ pub fn printable(text: &str) -> String {
 }
 
 fn short(id: &NodeId) -> String {
-    id.to_string().chars().take(8).collect()
+    id.to_string().chars().take(MIN_PREFIX).collect()
 }
 
 fn valid_name(name: &str) -> bool {
@@ -227,6 +229,7 @@ impl Chat {
             return Ok(Reply::say("the name list is full"));
         }
         self.names.insert(name.to_string(), id);
+        self.node.befriend(id)?;
         let text: String = self
             .names
             .iter()
@@ -258,17 +261,26 @@ impl Chat {
         let mut show = Vec::new();
         while let Some(message) = self.node.try_recv()? {
             self.heard.insert(message.source.0);
-            let who = self.label(&message.source);
+            let named = self.names.values().any(|id| *id == message.source);
+            // Someone we have not named is marked, so it cannot pass as a friend.
+            let who = if named {
+                self.label(&message.source)
+            } else {
+                format!("?{}", short(&message.source))
+            };
             let lock = if message.encrypted {
                 ""
             } else {
                 " (not encrypted)"
             };
             show.push(format!("<{who}>{lock} {}", printable(&message.text)));
-            // Only choose for the user when they have not chosen.
-            if self.peer.is_none() {
+            // Only choose for the user when they have not chosen, and only
+            // someone they named: otherwise a stranger would get what they type.
+            if self.peer.is_none() && named {
                 self.peer = Some(message.source);
                 show.push(format!("* replies go to {who}"));
+            } else if self.peer.is_none() {
+                show.push(format!("* to answer: /to {}", short(&message.source)));
             }
         }
         for (_, id) in self.node.take_delivered() {

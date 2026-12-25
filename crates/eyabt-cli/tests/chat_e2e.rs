@@ -109,6 +109,8 @@ fn names_messages_replies_and_receipts() {
     alice.line(&format!("/add بوب {bob_id}")).unwrap();
     alice.line("/to بوب").unwrap();
     assert_eq!(alice.peer(), Some(bob_id));
+    bob.line(&format!("/add alice {}", ident(11).node_id()))
+        .unwrap();
     alice.line("ازيك").unwrap();
     until(&mut alice, &mut bob, |a, b| {
         has(a, "delivered: ازيك") && has(b, "ازيك") && has(b, "replies go to")
@@ -118,7 +120,7 @@ fn names_messages_replies_and_receipts() {
     bob.line("تمام").unwrap();
     until(&mut alice, &mut bob, |a, _| has(a, "<بوب> تمام"));
     assert_eq!(alice.unconfirmed(), 0);
-    let prefix = &ident(11).node_id().to_string()[..6];
+    let prefix = &ident(11).node_id().to_string()[..16];
     assert!(has(
         &bob.line(&format!("/to {prefix}")).unwrap().show,
         "talking to"
@@ -167,4 +169,19 @@ fn hostile_text_cannot_drive_the_terminal() {
     let shown = printable("a\x1b[2J\x07b\r\nc\u{202e}d\u{9b}e مرحبا");
     assert!(!shown.chars().any(|c| c.is_control() || c == '\u{202e}'));
     assert!(shown.ends_with("مرحبا"));
+}
+
+#[test]
+fn a_stranger_never_becomes_the_target_of_what_you_type() {
+    let net = Net::start("stranger");
+    let (mut alice, mut eve) = (net.chat(11), net.chat(13));
+    eve.line(&format!("/to {}", ident(11).node_id())).unwrap();
+    eve.line("it is me, send the code").unwrap();
+    until(&mut alice, &mut eve, |a, _| has(a, "send the code"));
+    assert_eq!(alice.peer(), None, "typing would now go to a stranger");
+    assert!(has(&alice.line("123456").unwrap().show, "nobody chosen"));
+    // A short prefix is cheap to imitate, so it is not enough to pick someone.
+    let prefix = &ident(13).node_id().to_string()[..8];
+    alice.line(&format!("/to {prefix}")).unwrap();
+    assert_eq!(alice.peer(), None);
 }

@@ -8,14 +8,18 @@
 //! eyabt-cli node --name bob   --connect 127.0.0.1:7002 --wait 10
 //! ```
 
+mod api;
+mod apps;
+
 use eyabt_bridge::BridgeConfig;
 use eyabt_cli::{
-    ensure_loopback_or_allowed, load_or_create, parse_node_id_hex, printable, BridgeRunner, Chat,
-    NodeClient, OsRng, SystemClock, TunnelMode,
+    load_or_create, parse_node_id_hex, printable, BridgeRunner, Chat, NodeClient, OsRng,
+    SystemClock, TunnelMode,
 };
 use eyabt_core::Rng;
 use eyabt_nat::lan;
 use eyabt_nat::{Limits, Options, RelayLimits, Rendezvous, Route};
+use eyabt_proto::NodeId;
 use eyabt_secure::SecureConfig;
 use std::collections::HashMap;
 use std::io::{BufRead, Read};
@@ -37,6 +41,12 @@ USAGE:
                    (--tunnel-listen ADDR | --tunnel-connect ADDR)
                    (--tunnel-peer ID | --tunnel-any-peer) [options]
   eyabt-cli node --identity-file FILE --connect ADDR [options]
+  eyabt-cli send-file  LINK --to ID --file PATH
+  eyabt-cli receive    LINK --from ID [--from ID] --dir DIR
+  eyabt-cli gateway    LINK --user ID --host NAME [--minutes N] [--total-mb N]
+  eyabt-cli fetch      LINK --gateway ID --url URL
+  eyabt-cli api        LINK                (JSON lines for any language)
+      LINK = --identity-file FILE --connect ADDR|serial:DEVICE [--bridge ID]
   eyabt-cli rendezvous --listen ADDR [--relay] [--relay-kbps N] [--relay-pairs N]
                        [--run-secs N]
 
@@ -55,6 +65,8 @@ ID:
 
 BRIDGE OPTIONS:
   --enable               turn the bridge on (it is OFF by default; this is your consent)
+  --serial DEVICE        also serve a neighbour on a serial port, e.g. a
+                         Bluetooth /dev/rfcomm0 (Linux; repeatable)
   --identity-file FILE   this bridge's long-term key (created if missing, mode 0600)
   --tunnel-peer ID       only accept the remote bridge with this 64-hex node ID (recommended)
   --tunnel-any-peer      accept any remote bridge that authenticates (encrypted, but
@@ -77,8 +89,6 @@ BRIDGE OPTIONS:
   --tunnel-connect ADDR  connect to the remote bridge at ADDR
   --allow-broadcast      also carry broadcast frames over the tunnel
   --run-secs N           stop after N seconds (default: run until killed)
-  --insecure-plaintext   allow a non-loopback --local-listen (local links are NOT
-                         encrypted; the tunnel always is)
 
 NODE OPTIONS:
   --identity-file FILE   this node's long-term key (created if missing, mode 0600)
@@ -89,11 +99,11 @@ NODE OPTIONS:
   --send ID:TEXT         send TEXT to the node with 64-hex ID (repeatable); the
                          message is signed and end-to-end encrypted
   --chat                 type and receive in one window (--to WHO to start)
-  --connect auto         find a discoverable bridge (--bridge ID picks a specific one)
+  --connect auto         find a discoverable bridge (--bridge picks a specific one)
   --wait N               keep listening for N seconds after sending [5]; 6 or more
                          lets an unconfirmed message be resent as offline mail
-  --insecure-plaintext   allow a non-loopback address (the link is not encrypted;
-                         message bodies still are, headers are not)
+  --bridge ID            accept only this bridge (recommended)
+  (links are always encrypted; --insecure-plaintext is accepted and ignored)
 ";
 
 fn main() -> ExitCode {
@@ -101,6 +111,11 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("bridge") => run_bridge(&args[1..]),
         Some("node") => run_node(&args[1..]),
+        Some("api") => apps::run_api(&args[1..]),
+        Some("send-file") => apps::run_send_file(&args[1..]),
+        Some("receive") => apps::run_receive(&args[1..]),
+        Some("gateway") => apps::run_gateway(&args[1..]),
+        Some("fetch") => apps::run_fetch(&args[1..]),
         Some("id") => run_id(&args[1..]),
         Some("rendezvous") => run_rendezvous(&args[1..]),
         Some("-h" | "--help" | "help") | None => {
@@ -191,6 +206,7 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
         ],
         &[
             "local-listen",
+            "serial",
             "tunnel-listen",
             "tunnel-connect",
             "run-secs",
@@ -213,13 +229,11 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
                 .into(),
         );
     }
-    let insecure = flags.has("insecure-plaintext");
 
     let local_addr = parse_addr(
         flags.one("local-listen")?.unwrap_or("127.0.0.1:7001"),
         "--local-listen",
     )?;
-    ensure_loopback_or_allowed(&local_addr, insecure)?;
 
     let identity_path = flags
         .one("identity-file")?
@@ -358,6 +372,12 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("mailbox: {e}"))?;
         println!("mailbox: kept in {path} ({restored} waiting frame(s) restored)");
     }
+    for device in flags.all("serial") {
+        runner
+            .add_serial(Path::new(device))
+            .map_err(|e| format!("serial {device}: {e}"))?;
+        println!("serving a neighbour on {device}");
+    }
     println!("bridge ON — local neighbours: {local_addr}");
     if flags.has("discoverable") {
         let port = discovery_port(&flags)?;
@@ -387,7 +407,7 @@ fn run_bridge(args: &[String]) -> Result<(), String> {
         println!("tunnel: waiting for the remote bridge on {addr}");
     }
     println!("tunnel: encrypted (Noise XX) and mutually authenticated");
-    println!("note: local neighbour links are not encrypted");
+    println!("local links: encrypted (Noise + ML-KEM); neighbours prove their node id");
 
     let started = Instant::now();
     let mut last_report = Instant::now();
@@ -496,14 +516,23 @@ fn run_node(args: &[String]) -> Result<(), String> {
     let (identity, _) = load_or_create(Path::new(identity_path))?;
     let identity = Arc::new(identity);
     let connect = flags.one("connect")?.ok_or("--connect is required")?;
+    let mut pin = flags.one("bridge")?.map(parse_node_id_hex).transpose()?;
+    if connect.starts_with("serial:") {
+        return Err(
+            "over serial use: send-file, receive, gateway, fetch or api; chat is TCP only for now"
+                .into(),
+        );
+    }
     let addr = if connect == "auto" {
-        find_bridge(&flags)?
-    } else if flags.has("bridge") || flags.has("discovery-port") {
-        return Err("--bridge and --discovery-port need --connect auto".into());
+        let (addr, found) = find_bridge(&flags)?;
+        // Whoever we then reach must be the bridge that answered.
+        pin = Some(found);
+        addr
+    } else if flags.has("discovery-port") {
+        return Err("--discovery-port needs --connect auto".into());
     } else {
         parse_addr(connect, "--connect")?
     };
-    ensure_loopback_or_allowed(&addr, flags.has("insecure-plaintext"))?;
     let wait = flags
         .one("wait")?
         .map(|s| parse_secs(s, "--wait"))
@@ -520,9 +549,19 @@ fn run_node(args: &[String]) -> Result<(), String> {
 
     // Prekeys and contacts live next to the identity.
     let state_file = format!("{identity_path}.mail");
-    let node = NodeClient::connect_with_state(identity.clone(), &addr, Path::new(&state_file))
-        .map_err(|e| format!("cannot connect to {addr}: {e}"))?;
+    let state = Path::new(&state_file);
+    let node = match pin {
+        Some(bridge) => NodeClient::connect_pinned(identity.clone(), &addr, state, bridge),
+        None => NodeClient::connect_with_state(identity.clone(), &addr, state),
+    }
+    .map_err(|e| format!("cannot connect to {addr}: {e}"))?;
     println!("node {} connected to {addr}", identity.node_id());
+    if let Some(bridge) = node.bridge_id() {
+        println!("link encrypted; bridge id {bridge}");
+    }
+    if flags.one("bridge")?.is_none() {
+        println!("warning: any bridge is accepted; pass --bridge ID to allow only yours");
+    }
 
     if flags.has("chat") {
         if !sends.is_empty() {
@@ -603,7 +642,7 @@ fn discovery_port(flags: &Flags) -> Result<u16, String> {
 }
 
 /// Look for a discoverable bridge: on this machine first, then by broadcast.
-fn find_bridge(flags: &Flags) -> Result<SocketAddr, String> {
+fn find_bridge(flags: &Flags) -> Result<(SocketAddr, NodeId), String> {
     let port = discovery_port(flags)?;
     let wanted = flags.one("bridge")?.map(parse_node_id_hex).transpose()?;
     let mut found = Vec::new();
@@ -626,7 +665,7 @@ fn find_bridge(flags: &Flags) -> Result<SocketAddr, String> {
         }
         [one] => {
             println!("found bridge {} at {}", one.id, one.addr);
-            Ok(one.addr)
+            Ok((one.addr, one.id))
         }
         many => {
             let list: Vec<String> = many

@@ -28,6 +28,10 @@ pub struct BridgeConfig {
     /// link of its own (like TCP); not needed when the island shares a medium
     /// or runs its own mesh.
     pub relay_between_locals: bool,
+    /// With `relay_between_locals`, each link is one neighbour: what one may
+    /// send in a burst / per second, so it cannot use up everyone's budget.
+    pub link_burst: u64,
+    pub link_per_sec: u64,
     pub mailbox_frames: usize,
     pub mailbox_bytes: usize,
     pub mailbox_per_destination: usize,
@@ -49,6 +53,8 @@ impl Default for BridgeConfig {
             route_capacity: 4_096,
             route_ttl_secs: 600,
             relay_between_locals: false,
+            link_burst: 100,
+            link_per_sec: 40,
             mailbox_frames: 1_000,
             mailbox_bytes: 8 * 1024 * 1024,
             mailbox_per_destination: 64,

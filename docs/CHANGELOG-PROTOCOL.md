@@ -52,3 +52,13 @@
 ## Interactive chat (2026-12-24, v0.14.0)
 - No wire changes. `node --chat`, local nicknames.
 - **Fix:** text from a peer was printed raw, so it could carry terminal escape sequences. Control and text-reordering characters are now replaced before printing.
+
+## Encrypted neighbour links (2026-12-24, v0.15.0) — breaking
+- Node-to-bridge links now run the secure link; older nodes and bridges cannot connect. Upgrade all.
+- Mail state file version 3 (adds friends); reads versions 1 and 2.
+- Other changes: see ADR-0013 and SECURITY.md.
+
+## Application messages v1 + serial link (2026-12-25, v0.16.0)
+- New messages inside encrypted payloads, and serial record framing. Frame v1 unchanged.
+  Older nodes would show application messages as odd text; update all nodes together.
+- Bridges now relay signed broadcasts between local neighbours.

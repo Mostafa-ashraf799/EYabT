@@ -63,6 +63,8 @@ eyabt/
 └── .github/workflows/ci.yml      # fmt + clippy + test على Linux و Windows
 ```
 
+> v0.16: اتضافت `crates/eyabt-sdk/` و `bindings/python/`.
+
 ## ترتيب التنفيذ (من الوثيقة)
 
 | مرحلة | الناتج | الـ crates |

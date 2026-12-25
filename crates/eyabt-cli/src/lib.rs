@@ -13,29 +13,10 @@
 #![forbid(unsafe_code)]
 
 mod chat;
-mod files;
-mod identity;
-mod node;
 mod runner;
 
 pub use chat::{printable, Chat, Reply, CHAT_HELP};
-pub use eyabt_e2e::MessageId;
-pub use identity::{load_or_create, parse_node_id_hex, OsRng};
-pub use node::{NodeClient, Received};
-pub use runner::{ensure_loopback_or_allowed, BridgeRunner, TunnelMode};
-
-use eyabt_core::Clock;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-/// The real wall clock, for the platform layer only.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_secs(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    }
-}
+pub use eyabt_sdk::{
+    load_or_create, parse_node_id_hex, MessageId, NodeClient, OsRng, Received, SystemClock,
+};
+pub use runner::{BridgeRunner, TunnelMode};

@@ -168,6 +168,27 @@
 - العنوان = IP مصدر الرد + `tcp_port`. بحد أقصى 20 رد في الثانية.
 - الجسر بيرد بس لو `--discoverable`.
 
+## وصلة العقدة بالجسر (v0.15)
+نفس secure link بتاع النفق على TCP: العقدة initiator والجسر responder. الجسر بيقبل check-in بس لو `source` = هوية الوصلة.
+
+## Application messages (v0.16)
+
+Plaintext of a session-encrypted `Message`: `\0EYAP1` + one kind byte + fields
+(big-endian; names are `u8 length` + UTF-8; trailing data runs to the end).
+Only kind 14 (Query) is accepted from a signed broadcast.
+
+1 FileOffer(id16,size u64,sha256,name) · 2 FileAccept(id) · 3 FileAck(id,received u64) ·
+4 FileChunk(id,offset u64,data) · 5 FileDone(id,ok u8) · 6 FileCancel(id) ·
+7 StreamOpen(id,name) · 8 StreamAccept(id) · 9 StreamData(id,seq u32,data) · 10 StreamClose(id) ·
+11 Subscribe(topic) · 12 Unsubscribe(topic) · 13 Publish(topic,data) · 14 Query ·
+15 Services(count u8,names) · 16 Request(id,service,body) ·
+17 Response(id,status u16,total u32,offset u32,data)
+
+## Serial link (v0.16)
+
+`"EYS1"` + `u32` length + frame; length 0 = drop the link and start again.
+The secure link runs on top, as over TCP.
+
 ## Rendezvous protocol v1 (UDP، منفصل عن Frame)
 
 كل datagram: `"EYNR" || version=1 || type || nonce(8)` وبعدها الجسم. big-endian. الأطوال ثابتة، وأي طول تاني = تجاهل.

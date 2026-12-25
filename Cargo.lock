@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-bridge"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "eyabt-core",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-cli"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "eyabt-bridge",
@@ -425,18 +425,20 @@ dependencies = [
  "eyabt-e2e",
  "eyabt-nat",
  "eyabt-proto",
+ "eyabt-sdk",
  "eyabt-secure",
  "eyabt-transport",
  "eyabt-transport-quic",
  "eyabt-transport-tcp",
  "getrandom 0.2.17",
+ "serde_json",
  "sha2",
  "zeroize",
 ]
 
 [[package]]
 name = "eyabt-core"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "ed25519-dalek",
  "eyabt-proto",
@@ -447,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-e2e"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -464,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-nat"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "eyabt-core",
  "eyabt-proto",
@@ -475,15 +477,34 @@ dependencies = [
 
 [[package]]
 name = "eyabt-proto"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "thiserror",
 ]
 
 [[package]]
+name = "eyabt-sdk"
+version = "0.16.0"
+dependencies = [
+ "bytes",
+ "eyabt-bridge",
+ "eyabt-core",
+ "eyabt-e2e",
+ "eyabt-proto",
+ "eyabt-secure",
+ "eyabt-transport",
+ "eyabt-transport-tcp",
+ "getrandom 0.2.17",
+ "rustls",
+ "sha2",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "eyabt-secure"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "eyabt-bridge",
@@ -499,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "thiserror",
@@ -507,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport-quic"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "eyabt-transport",
@@ -519,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "eyabt-transport-tcp"
-version = "0.14.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "eyabt-transport",
@@ -645,6 +666,12 @@ checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "generic-array",
 ]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "js-sys"
@@ -1130,6 +1157,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1467,6 +1507,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1619,3 +1668,9 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

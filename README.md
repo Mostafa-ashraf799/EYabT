@@ -26,6 +26,8 @@
 | `eyabt-nat` / `eyabt-transport-quic` | rendezvous و relay ونفق QUIC |
 | `eyabt-cli` | أداة سطر أوامر: تشغيل جسر (`bridge`) وعقدة تجريبية (`node`) |
 
+- `eyabt-sdk`: الرسائل والملفات والبث والخدمات والبوابة للتطبيقات.
+
 ## التشغيل والاختبار
 
 ```
@@ -38,7 +40,7 @@ cargo test --workspace
 
 - **النفق** بين الجسرين مشفّر ومتوثّق من الطرفين دايمًا (Noise XX + هوية Ed25519).
 - **الرسائل** موقّعة ومشفّرة end-to-end **بـ forward secrecy**: كل رسالة ليها مفتاح بيتمسح بعد استخدامه، فتسريب المفاتيح الطويلة بعدين مايفكّش الرسايل القديمة. الجسر بيشوف الـ header بس، ومش بيمرّر أي إطار توقيعه مش سليم (يمنع انتحال `source_id` وتسميم الـ dedup وخطف المسارات).
-- الجسر **مقفول افتراضيًا** ولازم `--enable`. وصلات الجيران المحلية نفسها مش مشفرة (الـ payload مشفّر، الـ header لأ)، فالأداة بترفض عنوان محلي غير loopback إلا لو مررت `--insecure-plaintext`.
+- الجسر **مقفول افتراضيًا** ولازم `--enable`. كل الوصلات مشفّرة (النفق ووصلات الجيران). مراجعة الأمان: `SECURITY.md`.
 
 ```
 # 1) كل جسر وكل عقدة ليها هوية. الأمر بيطبع الـ node ID (وبيعمل الملف بصلاحية 0600)
@@ -115,17 +117,17 @@ eyabt-cli node --identity-file alice.key --connect <الجسر> --send <BOB_ID>:
 على جهاز الجسر:
 ```bash
 eyabt-cli bridge --enable --identity-file br.key --tunnel-any-peer --tunnel-listen 127.0.0.1:7100 \
-    --local-listen 0.0.0.0:7001 --insecure-plaintext --discoverable
+    --local-listen 0.0.0.0:7001 --discoverable
 ```
 على أي جهاز تاني في نفس الشبكة:
 ```bash
-eyabt-cli node --identity-file me.key --connect auto --insecure-plaintext --wait 30
+eyabt-cli node --identity-file me.key --connect auto --wait 30
 ```
-`--insecure-plaintext` لأن الوصلة المحلية نفسها مش مشفّرة (الرسايل مشفّرة، الـ header لأ). التفاصيل: `docs/adr/0012-lan-discovery-and-local-relay.md`.
+الوصلة المحلية مشفّرة. عشان تقبل جسرك بس ضيف `--bridge <ID الجسر>`. التفاصيل: `docs/adr/0012-lan-discovery-and-local-relay.md` و `SECURITY.md`.
 
 ## الشات (v0.14)
 ```bash
-eyabt-cli node --identity-file me.key --connect auto --insecure-plaintext --chat
+eyabt-cli node --identity-file me.key --connect auto --chat
 ```
 | الأمر | بيعمل إيه |
 |---|---|
@@ -136,6 +138,34 @@ eyabt-cli node --identity-file me.key --connect auto --insecure-plaintext --chat
 | `/quit` | خروج |
 
 أي سطر تاني بيتبعت. لو حد كلمك وإنت لسه ماخترتش، ردك بيروحله. الأسماء محفوظة في `me.key.names`.
+
+## الملفات والبوابة والبلوتوث والـ SDK (v0.16)
+`LINK` = `--identity-file FILE --connect IP:PORT` (ويفضّل `--bridge ID`).
+```
+# استقبال ملفات من أجهزة محددة بس
+eyabt-cli receive   LINK --from ALICE_ID --dir downloads
+eyabt-cli send-file LINK --to BOB_ID --file photo.jpg
+
+# بوابة إنترنت: مستخدمين ومواقع محددة بس
+eyabt-cli gateway LINK --user ALICE_ID --host example.com --minutes 60
+eyabt-cli fetch   LINK --gateway BOB_ID --url https://example.com/
+
+# لأي لغة برمجة (شوف docs/API.md)
+eyabt-cli api LINK
+```
+
+### بلوتوث (Linux، Serial Port Profile)
+بعد ما تعمل pair بين الجهازين:
+```
+# جهاز الجسر
+sudo sdptool add SP && sudo rfcomm watch 0 1        # بيطلّع /dev/rfcomm0 لما حد يتصل
+eyabt-cli bridge --enable ... --serial /dev/rfcomm0
+# الجهاز التاني
+sudo rfcomm bind 0 BRIDGE_BT_ADDRESS 1
+eyabt-cli api --identity-file me.key --connect serial:/dev/rfcomm0
+```
+`sdptool` محتاج BlueZ في وضع compat. **الخطوات دي متجربتش على بلوتوث حقيقي**؛ اللي اتجرب هو
+نفس الكود على منفذ serial وهمي (pty). الشغل على Android و Windows و BLE لسه متعملش.
 
 ## التجربة على شبكة حقيقية
 الخطوات في `docs/REAL-NETWORK-TEST.md`.

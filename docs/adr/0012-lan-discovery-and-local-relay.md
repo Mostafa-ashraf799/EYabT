@@ -10,6 +10,9 @@ Status: accepted (v0.13.0).
   TCP link) passes authenticated frames between local links, never back to the origin.
 
 ## Honest limits
+Since v0.15 the TCP link is encrypted and pinned to the bridge that answered (ADR-0013),
+which removes the reading and injection parts of the first point below.
+
 * The signature does not bind the IP address: someone on the LAN can forward a genuine
   answer from their own address and sit in the middle (they see headers and can drop
   frames, not read or forge messages).

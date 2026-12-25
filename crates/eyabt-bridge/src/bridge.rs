@@ -15,6 +15,11 @@ use std::sync::Arc;
 const MAX_PER_LINK_PER_POLL: usize = 1024;
 /// A mail check-in must be this fresh, which limits replaying one.
 pub const CHECK_IN_MAX_AGE_SECS: u64 = 60;
+/// With separate neighbour links: how long one may stay before proving itself
+/// with an authenticated frame, and how long a proven one may then stay quiet
+/// (nodes check in every 30 seconds).
+pub const SILENT_LINK_SECS: u64 = 10;
+pub const IDLE_LINK_SECS: u64 = 120;
 const MAILBOX_MAGIC: &[u8] = b"EYMB1";
 
 /// The saved mailbox is not in the expected format.
@@ -59,6 +64,27 @@ where
     }
 }
 
+struct LinkState {
+    limiter: RateLimit,
+    /// Drop the link if nothing authentic arrives before this.
+    expires_at: u64,
+    /// Who the link itself proved to be, when it authenticates.
+    peer: Option<NodeId>,
+}
+
+impl LinkState {
+    fn new(config: &BridgeConfig, now: u64) -> Self {
+        Self {
+            limiter: RateLimit::new(config.link_burst, config.link_per_sec, now),
+            expires_at: now + SILENT_LINK_SECS,
+            peer: None,
+        }
+    }
+}
+
+const BROADCAST_BURST: u64 = 20;
+const BROADCAST_PER_SEC: u64 = 5;
+
 /// A bridge between a local island and a tunnel.
 ///
 /// It reads headers only and edits `hop_limit` in place; payloads stay untouched.
@@ -66,11 +92,14 @@ pub struct Bridge {
     config: BridgeConfig,
     clock: Arc<dyn Clock>,
     locals: Vec<Box<dyn Transport>>,
+    /// One per entry of `locals`.
+    link_state: Vec<LinkState>,
     tunnel: Box<dyn Transport>,
     dedup: DedupCache,
     routes: RouteTable<Side>,
     limiter: RateLimit,
     verify_limiter: RateLimit,
+    broadcast_limiter: RateLimit,
     admission: Option<Box<dyn FrameAdmission>>,
     stats: BridgeStats,
     mailbox: Mailbox,
@@ -90,11 +119,17 @@ impl Bridge {
             per_destination: config.mailbox_per_destination,
             per_source: config.mailbox_per_source,
         });
+        let link_state = locals
+            .iter()
+            .map(|_| LinkState::new(&config, now))
+            .collect();
         Self {
+            link_state,
             dedup: DedupCache::new(config.dedup_capacity, config.dedup_ttl_secs),
             routes: RouteTable::new(config.route_capacity, config.route_ttl_secs),
             limiter: RateLimit::new(config.rate_burst, config.rate_per_sec, now),
             verify_limiter: RateLimit::new(config.verify_burst, config.verify_per_sec, now),
+            broadcast_limiter: RateLimit::new(BROADCAST_BURST, BROADCAST_PER_SEC, now),
             admission: None,
             config,
             clock,
@@ -132,6 +167,17 @@ impl Bridge {
     /// Attach another local link (e.g. a newly connected neighbour).
     pub fn add_local(&mut self, link: Box<dyn Transport>) {
         self.locals.push(link);
+        self.link_state
+            .push(LinkState::new(&self.config, self.clock.now_secs()));
+    }
+
+    /// Attach a local link that already proved it belongs to `peer`. Only that
+    /// peer's mail can be collected through it.
+    pub fn add_local_peer(&mut self, link: Box<dyn Transport>, peer: NodeId) {
+        self.add_local(link);
+        if let Some(state) = self.link_state.last_mut() {
+            state.peer = Some(peer);
+        }
     }
 
     /// Number of local links currently attached.
@@ -158,6 +204,7 @@ impl Bridge {
     /// Read everything waiting on all links and handle it. Returns how many
     /// frames were handled.
     pub fn poll(&mut self) -> usize {
+        self.drop_idle_links();
         let (inbound, dead) = self.receive_all();
         let count = inbound.len();
         for (frame, from, origin) in inbound {
@@ -166,9 +213,30 @@ impl Bridge {
         // Removed only now, so `origin` indexes stayed valid above.
         for index in dead.into_iter().rev() {
             self.locals.remove(index);
+            self.link_state.remove(index);
         }
         self.flush_to_tunnel();
         count
+    }
+
+    fn drop_idle_links(&mut self) {
+        if !self.config.relay_between_locals {
+            return;
+        }
+        let now = self.clock.now_secs();
+        for index in (0..self.locals.len()).rev() {
+            if self.link_state[index].expires_at < now {
+                self.locals.remove(index);
+                self.link_state.remove(index);
+            }
+        }
+    }
+
+    /// The link sent something authentic: let it stay.
+    fn keep_link(&mut self, origin: Option<usize>, now: u64) {
+        if let Some(link) = origin.and_then(|i| self.link_state.get_mut(i)) {
+            link.expires_at = now + IDLE_LINK_SECS;
+        }
     }
 
     /// Frames currently waiting in the mailbox.
@@ -246,7 +314,13 @@ impl Bridge {
     }
 
     /// A node on the island says "I am here": hand over what was waiting.
-    fn check_in(&mut self, header: &Header, payload: &[u8], now: u64) -> Outcome {
+    fn check_in(
+        &mut self,
+        header: &Header,
+        payload: &[u8],
+        origin: Option<usize>,
+        now: u64,
+    ) -> Outcome {
         let fresh = header.created_at.saturating_add(CHECK_IN_MAX_AGE_SECS) >= now
             && header.created_at <= now.saturating_add(CHECK_IN_MAX_AGE_SECS);
         // Without a filter nothing proves who is asking.
@@ -259,6 +333,13 @@ impl Bridge {
         if !self.verify_limiter.try_acquire(now) {
             return Outcome::Dropped(DropReason::VerifyBudget);
         }
+        // A check-in captured elsewhere is useless on someone else's link.
+        let link_peer = origin
+            .and_then(|i| self.link_state.get(i))
+            .and_then(|l| l.peer);
+        if link_peer.is_some_and(|peer| peer != header.source) {
+            return Outcome::Dropped(DropReason::Unauthenticated);
+        }
         if !admission.admit(header, payload) {
             return Outcome::Dropped(DropReason::Unauthenticated);
         }
@@ -266,12 +347,18 @@ impl Bridge {
             return Outcome::Dropped(DropReason::Duplicate);
         }
         self.dedup.insert(header.packet_id, now);
+        self.keep_link(origin, now);
         self.routes.learn(header.source, Side::Local, now);
         self.mailbox.purge(now);
         let me = header.source;
         let mut delivered = Vec::new();
         for entry in self.mailbox.entries.iter().filter(|e| e.destination == me) {
-            if !self.send_to(Side::Local, entry.frame.clone()) {
+            // Only to the link that asked, when we know which one that was.
+            let sent = match origin.and_then(|i| self.locals.get(i)) {
+                Some(link) => link.send(entry.frame.clone()).is_ok(),
+                None => self.send_to(Side::Local, entry.frame.clone()),
+            };
+            if !sent {
                 break;
             }
             delivered.push((entry.source, entry.packet_id));
@@ -350,6 +437,13 @@ impl Bridge {
             return drop(D::Disabled);
         }
 
+        // Before anything costs us time or shared budget.
+        if let Some(link) = origin.and_then(|i| self.link_state.get_mut(i)) {
+            if self.config.relay_between_locals && !link.limiter.try_acquire(now) {
+                return drop(D::RateLimited);
+            }
+        }
+
         let Ok((header, payload_len)) = decode_header(&frame) else {
             return drop(D::Malformed);
         };
@@ -363,7 +457,7 @@ impl Bridge {
             && header.flags.contains(Flags::STORE_AND_FORWARD)
             && matches!(header.destination, Destination::Broadcast)
         {
-            return self.check_in(&header, &frame[HEADER_LEN..], now);
+            return self.check_in(&header, &frame[HEADER_LEN..], origin, now);
         }
 
         // Local-only frames never cross, in either direction.
@@ -377,7 +471,11 @@ impl Bridge {
             Err(ForwardError::HopLimitExhausted) => return drop(D::HopLimit),
         }
 
-        if matches!(header.destination, Destination::Broadcast) && !self.config.allow_broadcast {
+        // Without `allow_broadcast` nothing broadcast crosses the tunnel, but
+        // neighbours who reach each other only through us still hear it.
+        let broadcast = matches!(header.destination, Destination::Broadcast);
+        let stays_here = broadcast && !self.config.allow_broadcast;
+        if stays_here && !(from == Side::Local && self.config.relay_between_locals) {
             return drop(D::BroadcastBlocked);
         }
 
@@ -393,6 +491,8 @@ impl Bridge {
         if self.dedup.contains(&header.packet_id, now) {
             return drop(D::Duplicate);
         }
+
+        self.keep_link(origin, now);
 
         // Frames from the island teach us who is local. Tunnel-sourced entries
         // are learned only after a frame is actually forwarded (see below).
@@ -420,6 +520,11 @@ impl Bridge {
             return drop(D::HopLimit);
         }
 
+        // One broadcast becomes many sends: keep them rare.
+        if broadcast && !self.broadcast_limiter.try_acquire(now) {
+            return drop(D::RateLimited);
+        }
+
         if !self.limiter.try_acquire(now) {
             // Not recorded as seen, so the sender can retry later.
             return drop(D::RateLimited);
@@ -433,6 +538,15 @@ impl Bridge {
                 Destination::Node(id) => self.routes.lookup(&id, now) != Some(Side::Tunnel),
             }
             && self.send_to_locals(&Bytes::from(out.clone()), origin);
+
+        if stays_here {
+            self.accept(&header, from, now);
+            return if relayed {
+                Outcome::Forwarded(Side::Local)
+            } else {
+                drop(D::BroadcastBlocked)
+            };
+        }
 
         let Some(target) = target else {
             if relayed {
@@ -502,11 +616,21 @@ impl Bridge {
         }
     }
 
-    /// Send on every local link except `skip`. `true` if any took it.
+    /// Send on every local link except `skip`. A unicast frame goes only to the
+    /// link that proved it is the destination, when there is one. `true` if any
+    /// link took it.
     fn send_to_locals(&self, frame: &Bytes, skip: Option<usize>) -> bool {
+        let owner = match decode_header(frame).map(|(h, _)| h.destination) {
+            Ok(Destination::Node(id)) if self.link_state.iter().any(|l| l.peer == Some(id)) => {
+                Some(id)
+            }
+            _ => None,
+        };
         let mut delivered = false;
         for (index, link) in self.locals.iter().enumerate() {
-            if Some(index) != skip && link.send(frame.clone()).is_ok() {
+            let wanted =
+                owner.is_none() || self.link_state.get(index).and_then(|l| l.peer) == owner;
+            if Some(index) != skip && wanted && link.send(frame.clone()).is_ok() {
                 delivered = true;
             }
         }

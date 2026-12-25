@@ -493,7 +493,6 @@ fn a_local_attacker_cannot_impersonate_alice_to_bob() {
     use eyabt_e2e::E2e;
     use eyabt_proto::{encode, Destination, Flags, Frame, Header, PacketId, PayloadType};
     use eyabt_transport::Transport;
-    use eyabt_transport_tcp::TcpLink;
 
     struct Fixed(u8);
     impl Rng for Fixed {
@@ -524,7 +523,8 @@ fn a_local_attacker_cannot_impersonate_alice_to_bob() {
         expires_at: now + 600,
     };
     let bob_id = ident(12).node_id();
-    let raw = TcpLink::connect(&local1, Duration::from_secs(2)).unwrap();
+    // Mallory has her own, perfectly legitimate encrypted link to the bridge.
+    let raw = secure_dial(local1, 13);
     let send = |header: Header, payload: Bytes| {
         raw.send(encode(&Frame { header, payload }).unwrap())
             .unwrap();
@@ -636,8 +636,34 @@ fn a_local_attacker_cannot_impersonate_alice_to_bob() {
     );
 }
 
+/// A raw neighbour link: handshake done, frames are up to the caller.
+fn secure_dial(to: SocketAddr, n: u8) -> eyabt_secure::SecureLink {
+    use eyabt_secure::{Role, SecureLink};
+    use eyabt_transport::Transport;
+    let tcp = eyabt_transport_tcp::TcpLink::connect(&to, Duration::from_secs(2)).unwrap();
+    let link = SecureLink::new(
+        Box::new(tcp),
+        Role::Initiator,
+        ident(n),
+        Arc::new(eyabt_cli::SystemClock),
+        SecureConfig::any_peer(),
+    )
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !link.is_ready() {
+        link.advance_handshake();
+        assert!(
+            Instant::now() < end && link.failure().is_none(),
+            "handshake"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    link
+}
+
 #[test]
 fn one_machine_cannot_take_every_local_neighbour_slot() {
+    use eyabt_transport::Transport;
     use std::net::TcpStream;
 
     let runner = BridgeRunner::new(
@@ -652,32 +678,37 @@ fn one_machine_cannot_take_every_local_neighbour_slot() {
     let stop = Arc::new(AtomicBool::new(false));
     let h = spawn(runner, stop.clone());
 
-    let mut conns: Vec<TcpStream> = (0..14)
+    let count_closed = |conns: &mut [TcpStream]| {
+        conns
+            .iter_mut()
+            .map(|c| {
+                c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+                usize::from(is_closed(c))
+            })
+            .sum::<usize>()
+    };
+    // Connections that never do the handshake: only 4 may wait per address.
+    let mut silent: Vec<TcpStream> = (0..10)
         .map(|_| TcpStream::connect(local).unwrap())
         .collect();
     thread::sleep(Duration::from_millis(400));
-    let mut closed = 0;
-    for c in &mut conns {
-        c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        if is_closed(c) {
-            closed += 1;
-        }
-    }
-    assert_eq!(closed, 6, "8 of 14 stay, 6 are refused");
-
-    // Closing connections gives their slots back.
-    conns.truncate(2);
+    assert_eq!(count_closed(&mut silent), 6);
+    drop(silent);
     thread::sleep(Duration::from_millis(400));
-    let fresh: Vec<TcpStream> = (0..6).map(|_| TcpStream::connect(local).unwrap()).collect();
+
+    // Real neighbours: at most 8 per address.
+    let mut links: Vec<_> = (0..8).map(|n| secure_dial(local, 20 + n)).collect();
+    thread::sleep(Duration::from_millis(200));
+    let mut ninth = vec![TcpStream::connect(local).unwrap()];
     thread::sleep(Duration::from_millis(300));
-    let mut still_open = 0;
-    for mut c in fresh {
-        c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        if !is_closed(&mut c) {
-            still_open += 1;
-        }
-    }
-    assert_eq!(still_open, 6, "slots freed by closed links are reusable");
+    assert_eq!(count_closed(&mut ninth), 1);
+    assert!(links.iter().all(|l| l.is_open()));
+
+    // Closing one gives its slot back.
+    links.pop();
+    thread::sleep(Duration::from_millis(400));
+    let fresh = secure_dial(local, 40);
+    assert!(fresh.is_open());
 
     stop.store(true, Ordering::SeqCst);
     h.join().unwrap();

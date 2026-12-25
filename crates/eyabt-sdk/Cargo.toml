@@ -1,0 +1,24 @@
+[package]
+name = "eyabt-sdk"
+description = "EYabT SDK: messages, files, streams, services and gateway"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+eyabt-proto.workspace = true
+eyabt-core.workspace = true
+eyabt-transport.workspace = true
+eyabt-transport-tcp.workspace = true
+eyabt-secure.workspace = true
+eyabt-e2e.workspace = true
+
+[dev-dependencies]
+eyabt-bridge.workspace = true

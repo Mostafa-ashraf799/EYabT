@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LicenseRef-EYabT-1.0
-use crate::files::write_private;
 use crate::OsRng;
 use crate::SystemClock;
 use bytes::Bytes;
@@ -8,16 +7,17 @@ use eyabt_core::Identity;
 use eyabt_nat::lan::Responder;
 use eyabt_nat::{discover_with, Discovery, NatError, Options, Route};
 use eyabt_proto::NodeId;
+use eyabt_sdk::write_private;
 use eyabt_secure::{PeerHandle, Role, SecureConfig, SecureLink};
 use eyabt_transport::{ClosedLink, LinkCaps, Transport, TransportError};
 use eyabt_transport_quic::{PunchHandle, QuicEndpoint};
-use eyabt_transport_tcp::TcpLink;
+use eyabt_transport_tcp::{StreamLink, TcpLink};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// How many local neighbours one bridge accepts (bounds memory and threads).
@@ -30,6 +30,10 @@ const MAX_PENDING: usize = 16;
 const MAX_PENDING_PER_IP: usize = 4;
 /// Local neighbour links per remote IP, so one machine cannot take every slot.
 const MAX_LOCALS_PER_IP: usize = 8;
+
+/// Neighbour connections still doing their handshake, in total and per IP.
+const MAX_PENDING_LOCALS: usize = 16;
+const MAX_PENDING_LOCALS_PER_IP: usize = 4;
 
 /// How the tunnel to the remote bridge is established.
 pub enum TunnelMode {
@@ -136,20 +140,6 @@ impl TunnelMode {
     }
 }
 
-/// Refuse non-loopback addresses unless the operator explicitly accepts
-/// plaintext. Used for the *local* side (neighbours and demo nodes), which is
-/// not encrypted; the bridge-to-bridge tunnel always is.
-pub fn ensure_loopback_or_allowed(addr: &SocketAddr, allow_insecure: bool) -> Result<(), String> {
-    if addr.ip().is_loopback() || allow_insecure {
-        Ok(())
-    } else {
-        Err(format!(
-            "{addr} is not a loopback address and local links are NOT encrypted; \
-             pass --insecure-plaintext to accept that risk"
-        ))
-    }
-}
-
 /// A link that counts itself against its remote IP and gives the slot back
 /// when it is dropped (closed by either side, pruned by the bridge, ...).
 struct Counted {
@@ -198,6 +188,8 @@ pub struct BridgeRunner {
     /// Incoming tunnel connections still proving who they are (listen mode).
     pending: Vec<(IpAddr, SecureLink)>,
     local_slots: HashMap<IpAddr, Arc<AtomicUsize>>,
+    pending_locals: Vec<(IpAddr, SecureLink)>,
+    serial: Vec<SerialSlot>,
     mailbox_file: Option<MailboxFile>,
     responder: Option<Responder>,
 }
@@ -240,6 +232,8 @@ impl BridgeRunner {
             peer: None,
             pending: Vec::new(),
             local_slots: HashMap::new(),
+            pending_locals: Vec::new(),
+            serial: Vec::new(),
             mailbox_file: None,
             responder: None,
         })
@@ -319,6 +313,7 @@ impl BridgeRunner {
             responder.poll(&self.identity);
         }
         self.accept_locals();
+        self.drive_serial();
         self.maintain_tunnel();
         let handled = self.bridge.poll();
         let due = self
@@ -334,20 +329,112 @@ impl BridgeRunner {
         handled
     }
 
+    /// Also serve a neighbour on a serial device (e.g. Bluetooth RFCOMM).
+    pub fn add_serial(&mut self, device: &Path) -> io::Result<()> {
+        let identity = self.identity.clone();
+        let link = serial_link(identity, device)?;
+        self.serial.push(SerialSlot {
+            device: device.to_path_buf(),
+            state: SerialState::Handshake(Box::new(link)),
+            retry_at: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn drive_serial(&mut self) {
+        for slot in &mut self.serial {
+            match std::mem::replace(&mut slot.state, SerialState::Down) {
+                SerialState::Down => {
+                    if Instant::now() >= slot.retry_at {
+                        // Opening a port can block (the terminal layer may wait
+                        // for old output), so it happens off the bridge thread.
+                        let (tx, rx) = mpsc::channel();
+                        let identity = self.identity.clone();
+                        let device = slot.device.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(serial_link(identity, &device).map(Box::new));
+                        });
+                        slot.state = SerialState::Opening(rx);
+                    }
+                }
+                SerialState::Opening(rx) => match rx.try_recv() {
+                    Ok(Ok(link)) => slot.state = SerialState::Handshake(link),
+                    Err(mpsc::TryRecvError::Empty) => slot.state = SerialState::Opening(rx),
+                    _ => slot.retry_at = Instant::now() + RECONNECT_INTERVAL,
+                },
+                SerialState::Handshake(link) => {
+                    link.advance_handshake();
+                    if let Some(peer) = link.peer().filter(|_| link.is_ready()) {
+                        let open = Arc::new(AtomicBool::new(true));
+                        let shared = Shared {
+                            link: *link,
+                            open: open.clone(),
+                        };
+                        self.bridge.add_local_peer(Box::new(shared), peer);
+                        slot.state = SerialState::Up(open);
+                    } else if link.failure().is_some() || !link.is_open() {
+                        slot.retry_at = Instant::now() + RECONNECT_INTERVAL;
+                    } else {
+                        slot.state = SerialState::Handshake(link);
+                    }
+                }
+                SerialState::Up(open) => {
+                    // The bridge drops the link when it dies; then we reopen.
+                    if Arc::strong_count(&open) > 1 {
+                        slot.state = SerialState::Up(open);
+                    } else {
+                        slot.retry_at = Instant::now();
+                    }
+                }
+            }
+        }
+    }
+
     fn accept_locals(&mut self) {
         // Forget IPs that no longer hold any slot, so this map stays small.
         self.local_slots
             .retain(|_, slot| slot.load(Ordering::SeqCst) > 0);
         while let Ok((stream, from)) = self.local_listener.accept() {
-            if self.bridge.local_count() >= self.max_locals {
+            let ip = from.ip();
+            let same_ip = self.pending_locals.iter().filter(|(p, _)| *p == ip).count();
+            if self.bridge.local_count() + self.pending_locals.len() >= self.max_locals
+                || self.pending_locals.len() >= MAX_PENDING_LOCALS
+                || same_ip >= MAX_PENDING_LOCALS_PER_IP
+            {
                 continue; // dropping the stream closes it
             }
-            let slot = self.local_slots.entry(from.ip()).or_default().clone();
+            let slot = self.local_slots.entry(ip).or_default().clone();
             if slot.load(Ordering::SeqCst) >= MAX_LOCALS_PER_IP {
                 continue;
             }
-            if let Ok(link) = TcpLink::from_stream(stream) {
-                self.bridge.add_local(Box::new(Counted::new(link, slot)));
+            let Ok(link) = TcpLink::from_stream(stream) else {
+                continue;
+            };
+            // Any node may connect, but the link is encrypted and it must prove
+            // which node it is.
+            let secure = SecureLink::new(
+                Box::new(Counted::new(link, slot)),
+                Role::Responder,
+                self.identity.clone(),
+                Arc::new(SystemClock),
+                SecureConfig::any_peer(),
+            );
+            if let Ok(secure) = secure {
+                self.pending_locals.push((ip, secure));
+            }
+        }
+
+        let mut index = 0;
+        while index < self.pending_locals.len() {
+            let link = &self.pending_locals[index].1;
+            link.advance_handshake();
+            if !link.is_open() {
+                self.pending_locals.remove(index);
+            } else if let Some(peer) = link.peer().filter(|_| link.is_ready()) {
+                let (_, link) = self.pending_locals.remove(index);
+                self.bridge.add_local_peer(Box::new(link), peer);
+            } else {
+                index += 1;
             }
         }
     }
@@ -475,4 +562,52 @@ impl BridgeRunner {
             }
         }
     }
+}
+
+struct SerialSlot {
+    device: PathBuf,
+    state: SerialState,
+    retry_at: Instant,
+}
+
+enum SerialState {
+    Down,
+    Opening(mpsc::Receiver<io::Result<Box<SecureLink>>>),
+    Handshake(Box<SecureLink>),
+    /// Shared with the link inside the bridge: one owner left means it is gone.
+    Up(Arc<AtomicBool>),
+}
+
+struct Shared {
+    link: SecureLink,
+    open: Arc<AtomicBool>,
+}
+
+impl Transport for Shared {
+    fn caps(&self) -> LinkCaps {
+        self.link.caps()
+    }
+    fn send(&self, frame: Bytes) -> Result<(), TransportError> {
+        self.link.send(frame)
+    }
+    fn try_recv(&self) -> Result<Option<Bytes>, TransportError> {
+        self.link.try_recv()
+    }
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::SeqCst) && self.link.is_open()
+    }
+    fn is_ready(&self) -> bool {
+        self.link.is_ready()
+    }
+}
+
+fn serial_link(identity: Arc<Identity>, device: &Path) -> io::Result<SecureLink> {
+    SecureLink::new(
+        Box::new(StreamLink::open_serial(device)?),
+        Role::Responder,
+        identity,
+        Arc::new(SystemClock),
+        SecureConfig::any_peer(),
+    )
+    .map_err(io::Error::other)
 }

@@ -27,6 +27,8 @@ zeroize.workspace = true
 eyabt-bridge.workspace = true
 eyabt-secure.workspace = true
 eyabt-e2e.workspace = true
+eyabt-sdk.workspace = true
+serde_json.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]

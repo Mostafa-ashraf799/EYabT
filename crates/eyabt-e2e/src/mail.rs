@@ -27,7 +27,7 @@ use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
 use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768, Seed};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -42,7 +42,12 @@ pub const BUNDLE_LEN: usize = 8 + 32 + KEM_EK_LEN + 8 + 32 + 64;
 const BUNDLE_DOMAIN: &[u8] = b"eyabt-prekey-v1";
 const MAIL_DOMAIN: &[u8] = b"eyabt-e2e-mail-v1";
 const MAIL_BODY_MIN: usize = 32 + KEM_CT_LEN + TAG_LEN;
-const STATE_VERSION: u8 = 2;
+const STATE_VERSION: u8 = 3;
+/// Peers we chose to write to. Strangers cannot push them out or crowd them out.
+const MAX_FRIENDS: usize = 256;
+/// What all strangers together, and one stranger, may hold of the replay memory.
+const MAX_SEEN_STRANGERS: usize = MAX_SEEN / 2;
+const MAX_SEEN_PER_STRANGER: usize = 64;
 const MAX_AWAITED: usize = 1_024;
 const MAX_HANDLED: usize = 8_192;
 const MAX_HANDLED_PER_SENDER: usize = 512;
@@ -97,6 +102,7 @@ pub struct MailState {
     awaited: HashMap<MessageId, (NodeId, u64)>,
     /// Messages already shown: (sender, id) -> expires_at
     handled: HashMap<(NodeId, MessageId), u64>,
+    friends: HashSet<NodeId>,
 }
 
 fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8], E2eError> {
@@ -160,6 +166,29 @@ fn mail_key(
 impl MailState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Mark `peer` as someone we chose to talk to. Returns `true` if that is
+    /// new (save the state). Never call this just because a peer wrote to us.
+    pub fn befriend(&mut self, peer: NodeId) -> bool {
+        (self.friends.contains(&peer) || self.friends.len() < MAX_FRIENDS)
+            && self.friends.insert(peer)
+    }
+
+    /// Is there room to remember one more piece of mail from `sender`?
+    fn has_room_for(&self, sender: NodeId) -> bool {
+        let theirs = self.seen.values().filter(|(_, s)| *s == sender).count();
+        if self.friends.contains(&sender) {
+            return theirs < MAX_SEEN_PER_SENDER && self.seen.len() < MAX_SEEN;
+        }
+        let strangers = self
+            .seen
+            .values()
+            .filter(|(_, s)| !self.friends.contains(s))
+            .count();
+        theirs < MAX_SEEN_PER_STRANGER
+            && strangers < MAX_SEEN_STRANGERS
+            && self.seen.len() < MAX_SEEN
     }
 
     /// Expect a receipt for `id` from `peer` until `expires_at`. When full,
@@ -279,13 +308,18 @@ impl MailState {
                 return Ok(()); // an older bundle replayed: keep the newer one
             }
         } else if self.contacts.len() >= MAX_CONTACTS {
+            // Friends are never pushed out; a stranger may not fit at all.
             let soonest = self
                 .contacts
                 .iter()
+                .filter(|(k, _)| !self.friends.contains(k))
                 .min_by_key(|(_, c)| c.valid_until)
                 .map(|(k, _)| *k);
-            if let Some(k) = soonest {
-                self.contacts.remove(&k);
+            match soonest {
+                Some(k) => {
+                    self.contacts.remove(&k);
+                }
+                None => return Err(E2eError::TooLarge),
             }
         }
         self.contacts.insert(
@@ -410,9 +444,7 @@ impl MailState {
             return Err(E2eError::Replay);
         }
         // Full replay memory fails closed: forgetting would allow replays.
-        if self.seen.len() >= MAX_SEEN
-            || self.seen.values().filter(|(_, s)| *s == sender).count() >= MAX_SEEN_PER_SENDER
-        {
+        if !self.has_room_for(sender) {
             return Err(E2eError::TooLarge);
         }
 
@@ -486,6 +518,10 @@ impl MailState {
             out.extend_from_slice(id);
             out.extend_from_slice(&expires.to_be_bytes());
         }
+        out.extend_from_slice(&(self.friends.len() as u32).to_be_bytes());
+        for peer in &self.friends {
+            out.extend_from_slice(&peer.0);
+        }
         out
     }
 
@@ -494,7 +530,7 @@ impl MailState {
         let data = &mut data;
         // Version 1 (v0.11) is the same without the two receipt tables.
         let [version] = array::<1>(data)?;
-        if version != 1 && version != STATE_VERSION {
+        if !(1..=STATE_VERSION).contains(&version) {
             return Err(E2eError::Malformed);
         }
         let count = |data: &mut &[u8], max: usize| -> Result<usize, E2eError> {
@@ -539,6 +575,11 @@ impl MailState {
                 state.handled.insert((sender, id), expires);
             }
         }
+        if version >= 3 {
+            for _ in 0..count(data, MAX_FRIENDS)? {
+                state.friends.insert(NodeId(array(data)?));
+            }
+        }
         if !data.is_empty() {
             return Err(E2eError::Malformed);
         }
@@ -570,5 +611,61 @@ mod tests {
         assert_ne!(base, key(1, 9, 4, 7));
         assert_ne!(base, key(1, 3, 9, 7));
         assert_ne!(base, key(1, 3, 4, 9));
+    }
+
+    fn ident(n: u16) -> Identity {
+        let mut seed = [3u8; 32];
+        seed[..2].copy_from_slice(&n.to_be_bytes());
+        Identity::from_seed(&seed)
+    }
+
+    #[test]
+    fn strangers_cannot_fill_the_replay_memory_against_a_friend() {
+        let mut state = MailState::new();
+        let friend = NodeId([9; 32]);
+        state.befriend(friend);
+        // Many made-up senders, each as greedy as it is allowed to be.
+        let mut n = 0u32;
+        for sender in 0..200u16 {
+            let sender = ident(sender).node_id();
+            while state.has_room_for(sender) {
+                let mut id = [0u8; 16];
+                id[..4].copy_from_slice(&n.to_be_bytes());
+                state.seen.insert(PacketId(id), (u64::MAX, sender));
+                n += 1;
+            }
+        }
+        assert_eq!(state.seen.len(), MAX_SEEN_STRANGERS);
+        assert!(state.has_room_for(friend));
+    }
+
+    #[test]
+    fn strangers_cannot_push_a_friends_prekey_out() {
+        let mut own = MailState::new();
+        let mut fill = |out: &mut [u8]| out.fill(5);
+        struct Fixed<'a>(&'a mut dyn FnMut(&mut [u8]));
+        impl Rng for Fixed<'_> {
+            fn fill_bytes(&mut self, out: &mut [u8]) {
+                (self.0)(out)
+            }
+        }
+        own.maintain(1_000, &mut Fixed(&mut fill));
+        let friend = ident(0);
+        let mut state = MailState::new();
+        state.befriend(friend.node_id());
+        // Expires before everyone after it, so it would be the first to go.
+        let bundle = own.bundle(&friend).unwrap();
+        state.remember(friend.node_id(), &bundle, 1_000).unwrap();
+        let mut later = MailState::new();
+        later.maintain(1_100, &mut Fixed(&mut fill));
+        for n in 1..=(MAX_CONTACTS as u16 + 20) {
+            let other = ident(n);
+            let bundle = later.bundle(&other).unwrap();
+            state.remember(other.node_id(), &bundle, 1_000).unwrap();
+        }
+        assert_eq!(state.contacts.len(), MAX_CONTACTS);
+        assert!(state.contacts.contains_key(&friend.node_id()));
+        let restored = MailState::from_bytes(&state.to_bytes(), 1_000).unwrap();
+        assert!(restored.friends.contains(&friend.node_id()));
     }
 }

@@ -272,7 +272,7 @@ fn a_resent_message_is_shown_once() {
 fn version_1_state_still_loads() {
     let mut p = pair();
     let mut old = p.bob_mail.to_bytes().to_vec();
-    old.truncate(old.len() - 8); // the two empty receipt tables
+    old.truncate(old.len() - 12); // the empty receipt and friend tables
     old[0] = 1;
     p.bob_mail = MailState::from_bytes(&old, NOW).unwrap();
     let (h, payload) = p.seal(1, b"upgrade");
